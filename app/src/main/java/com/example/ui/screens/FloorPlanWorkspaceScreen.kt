@@ -1,0 +1,467 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.data.db.entities.DeviceCandidateEntity
+import com.example.data.db.entities.DoorEntity
+import com.example.data.db.entities.FloorEntity
+import com.example.data.db.entities.ReconFindingEntity
+import com.example.data.db.entities.RoomEntity
+import com.example.data.db.entities.SurveyPositionEntity
+import com.example.data.db.entities.UserAnnotationEntity
+import com.example.data.db.entities.WallEntity
+import com.example.data.db.entities.WindowEntity
+import com.example.domain.model.Coordinate3D
+import com.example.domain.model.FloorPlanLayerVisibility
+import com.example.domain.model.FloorPlanTool
+import com.example.domain.model.HeatmapGrid
+import com.example.domain.model.ScanSessionState
+import com.example.domain.model.SpatialViewMode
+import com.example.domain.model.WallMaterial
+import com.example.ui.components.EmptyInstrumentState
+import com.example.ui.components.FloorPlanCanvas
+import com.example.ui.components.TelemetryPill
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FloorPlanWorkspaceScreen(
+    floors: List<FloorEntity>,
+    activeFloor: FloorEntity?,
+    rooms: List<RoomEntity>,
+    walls: List<WallEntity>,
+    doors: List<DoorEntity>,
+    windows: List<WindowEntity>,
+    candidates: List<DeviceCandidateEntity>,
+    surveyPositions: List<SurveyPositionEntity>,
+    annotations: List<UserAnnotationEntity>,
+    reconFindings: List<ReconFindingEntity>,
+    heatmapGrid: HeatmapGrid?,
+    layers: FloorPlanLayerVisibility,
+    viewMode: SpatialViewMode,
+    activeTool: FloorPlanTool,
+    activeWallMaterial: WallMaterial,
+    handsetPosition: Coordinate3D,
+    handsetHeadingDeg: Float,
+    phoneHeightMeters: Float,
+    selectedCandidateIds: Set<Long>,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    scanState: ScanSessionState,
+    onSelectFloor: (Long) -> Unit,
+    onSetViewMode: (SpatialViewMode) -> Unit,
+    onSetActiveTool: (FloorPlanTool) -> Unit,
+    onSetWallMaterial: (WallMaterial) -> Unit,
+    onUpdateLayers: ((FloorPlanLayerVisibility) -> FloorPlanLayerVisibility) -> Unit,
+    onDrawWall: (Coordinate3D, Coordinate3D) -> Unit,
+    onAddRoom: (String, Float, Float, Float, Float) -> Unit,
+    onAddDoor: (Coordinate3D) -> Unit,
+    onAddWindow: (Coordinate3D) -> Unit,
+    onAddAnnotation: (String, String, Coordinate3D) -> Unit,
+    onCalibrateScale: (Coordinate3D, Coordinate3D, Float) -> Unit,
+    onSetHandsetPosition: (Coordinate3D) -> Unit,
+    onRecordSurveyCheckpoint: (String) -> Unit,
+    onSelectCandidate: (Long) -> Unit,
+    onDragCandidate: (Long, Coordinate3D) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onUpdateBackground: (Uri?, Float) -> Unit,
+    onOpenCameraMapping: () -> Unit,
+    onRecomputeLocations: () -> Unit
+) {
+    if (activeFloor == null) {
+        EmptyInstrumentState(
+            icon = Icons.Default.Layers,
+            title = "No Active Environment",
+            subtitle = "Create or select an environment in the Projects tab to construct a floor plan."
+        )
+        return
+    }
+
+    var showLayersSheet by remember { mutableStateOf(false) }
+    var floorMenuOpen by remember { mutableStateOf(false) }
+    var materialMenuOpen by remember { mutableStateOf(false) }
+
+    var pendingRoomRect by remember { mutableStateOf<Pair<Coordinate3D, Coordinate3D>?>(null) }
+    var pendingAnnotationPoint by remember { mutableStateOf<Coordinate3D?>(null) }
+    val calPoints = remember { mutableStateListOf<Coordinate3D>() }
+    var showCalibrationDialog by remember { mutableStateOf(false) }
+    var bgOpacity by remember(activeFloor.id) { mutableFloatStateOf(activeFloor.backgroundOpacity) }
+
+    // Zero-permission Android Photo Picker for reference floor-plan image import
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onUpdateBackground(uri, bgOpacity)
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+        // Top Spatial Control Strip
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box {
+                OutlinedButton(onClick = { floorMenuOpen = true }) {
+                    Text(activeFloor.name)
+                }
+                DropdownMenu(expanded = floorMenuOpen, onDismissRequest = { floorMenuOpen = false }) {
+                    floors.forEach { f ->
+                        DropdownMenuItem(
+                            text = { Text("${f.name} (z=${f.elevationMeters}m)") },
+                            onClick = {
+                                floorMenuOpen = false
+                                onSelectFloor(f.id)
+                            }
+                        )
+                    }
+                }
+            }
+
+            FilterChip(
+                selected = viewMode == SpatialViewMode.MODE_2_5D,
+                onClick = {
+                    onSetViewMode(
+                        if (viewMode == SpatialViewMode.MODE_2D) SpatialViewMode.MODE_2_5D else SpatialViewMode.MODE_2D
+                    )
+                },
+                leadingIcon = { Icon(Icons.Default.ViewInAr, contentDescription = null) },
+                label = { Text(if (viewMode == SpatialViewMode.MODE_2_5D) "2.5D" else "2D") },
+                modifier = Modifier.testTag("toggle_25d_button")
+            )
+
+            IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.testTag("undo_button")) {
+                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
+            }
+            IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.testTag("redo_button")) {
+                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
+            }
+            IconButton(onClick = { showLayersSheet = true }, modifier = Modifier.testTag("layers_button")) {
+                Icon(Icons.Default.Layers, contentDescription = "Map Layers")
+            }
+            IconButton(onClick = onOpenCameraMapping, modifier = Modifier.testTag("camera_mapping_button")) {
+                Icon(Icons.Default.CameraAlt, contentDescription = "Camera/AR Mapping")
+            }
+            IconButton(
+                onClick = {
+                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                modifier = Modifier.testTag("import_blueprint_button")
+            ) {
+                Icon(Icons.Default.Image, contentDescription = "Import Background Plan")
+            }
+            OutlinedButton(onClick = onRecomputeLocations, modifier = Modifier.testTag("solve_locations_button")) {
+                Icon(Icons.Default.Radar, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text("Estimate Pos")
+            }
+        }
+
+        // Tool Strip
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf(
+                FloorPlanTool.SELECT to "Select / Pan",
+                FloorPlanTool.DRAW_WALL to "Wall",
+                FloorPlanTool.ADD_ROOM to "Room",
+                FloorPlanTool.ADD_DOOR to "Door",
+                FloorPlanTool.ADD_WINDOW to "Window",
+                FloorPlanTool.DRAG_MARKER to "Move Device",
+                FloorPlanTool.MARK_SURVEY_POINT to "Survey Pt",
+                FloorPlanTool.ADD_ANNOTATION to "Note",
+                FloorPlanTool.CALIBRATE_SCALE to "Scale"
+            ).forEach { (tool, label) ->
+                FilterChip(
+                    selected = activeTool == tool,
+                    onClick = {
+                        onSetActiveTool(tool)
+                        if (tool != FloorPlanTool.CALIBRATE_SCALE) calPoints.clear()
+                    },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("tool_${tool.name.lowercase()}")
+                )
+            }
+
+            if (activeTool == FloorPlanTool.DRAW_WALL) {
+                Box {
+                    OutlinedButton(onClick = { materialMenuOpen = true }) {
+                        Text(activeWallMaterial.label)
+                    }
+                    DropdownMenu(expanded = materialMenuOpen, onDismissRequest = { materialMenuOpen = false }) {
+                        WallMaterial.entries.forEach { mat ->
+                            DropdownMenuItem(
+                                text = { Text("${mat.label} (-${mat.attenuationDb24Ghz}dB)") },
+                                onClick = {
+                                    materialMenuOpen = false
+                                    onSetWallMaterial(mat)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact Telemetry Status Bar
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TelemetryPill("SCAN", scanState.label)
+            TelemetryPill("DEVICES", candidates.count { !it.markerRemovedFromPlot && !it.markerHidden }.toString())
+            TelemetryPill("WALLS", walls.size.toString())
+            TelemetryPill("SURVEY PTS", surveyPositions.size.toString())
+        }
+
+        // Interactive 2D / 2.5D Canvas
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            FloorPlanCanvas(
+                floor = activeFloor,
+                rooms = rooms,
+                walls = walls,
+                doors = doors,
+                windows = windows,
+                candidates = candidates,
+                surveyPositions = surveyPositions,
+                annotations = annotations,
+                reconFindings = reconFindings,
+                heatmapGrid = heatmapGrid,
+                layers = layers,
+                viewMode = viewMode,
+                activeTool = activeTool,
+                handsetPosition = handsetPosition,
+                handsetHeadingDeg = handsetHeadingDeg,
+                phoneHeightMeters = phoneHeightMeters,
+                selectedCandidateIds = selectedCandidateIds,
+                calibrationPoints = calPoints.toList(),
+                onTapWorld = { worldPt ->
+                    when (activeTool) {
+                        FloorPlanTool.ADD_DOOR -> onAddDoor(worldPt)
+                        FloorPlanTool.ADD_WINDOW -> onAddWindow(worldPt)
+                        FloorPlanTool.MARK_SURVEY_POINT -> {
+                            onSetHandsetPosition(worldPt)
+                            onRecordSurveyCheckpoint("Manual Pt")
+                        }
+                        FloorPlanTool.ADD_ANNOTATION -> pendingAnnotationPoint = worldPt
+                        FloorPlanTool.CALIBRATE_SCALE -> {
+                            calPoints.add(worldPt)
+                            if (calPoints.size == 2) showCalibrationDialog = true
+                        }
+                        FloorPlanTool.SELECT -> onSetHandsetPosition(worldPt)
+                        else -> {}
+                    }
+                },
+                onDrawWallComplete = onDrawWall,
+                onAddRoomRect = { s, e -> pendingRoomRect = s to e },
+                onSelectCandidate = onSelectCandidate,
+                onDragCandidate = onDragCandidate
+            )
+        }
+    }
+
+    // Independent Map Layers Bottom Sheet
+    if (showLayersSheet) {
+        ModalBottomSheet(onDismissRequest = { showLayersSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Map Layers & Reference Overlay", style = MaterialTheme.typography.titleLarge)
+                LayerToggleRow("Structural Geometry (Walls/Rooms)", layers.structuralGeometry) { v ->
+                    onUpdateLayers { it.copy(structuralGeometry = v) }
+                }
+                LayerToggleRow("Wi-Fi Devices", layers.wifiDevices) { v ->
+                    onUpdateLayers { it.copy(wifiDevices = v) }
+                }
+                LayerToggleRow("Bluetooth / BLE Devices", layers.bluetoothDevices) { v ->
+                    onUpdateLayers { it.copy(bluetoothDevices = v) }
+                }
+                LayerToggleRow("Unknown Transmitters", layers.unknownTransmitters) { v ->
+                    onUpdateLayers { it.copy(unknownTransmitters = v) }
+                }
+                LayerToggleRow("Uncertainty Regions", layers.uncertaintyRegions) { v ->
+                    onUpdateLayers { it.copy(uncertaintyRegions = v) }
+                }
+                LayerToggleRow("Survey Positions", layers.surveyPositions) { v ->
+                    onUpdateLayers { it.copy(surveyPositions = v) }
+                }
+                LayerToggleRow("Signal Heatmaps", layers.signalHeatmaps) { v ->
+                    onUpdateLayers { it.copy(signalHeatmaps = v) }
+                }
+                LayerToggleRow("User Annotations", layers.annotations) { v ->
+                    onUpdateLayers { it.copy(annotations = v) }
+                }
+                LayerToggleRow("Magnetic Anomalies", layers.magneticAnomalies) { v ->
+                    onUpdateLayers { it.copy(magneticAnomalies = v) }
+                }
+                LayerToggleRow("Optical Findings", layers.opticalFindings) { v ->
+                    onUpdateLayers { it.copy(opticalFindings = v) }
+                }
+                if (activeFloor.backgroundImageUri != null) {
+                    Text("Reference Image Opacity (${(bgOpacity * 100).toInt()}%)", style = MaterialTheme.typography.titleSmall)
+                    Slider(
+                        value = bgOpacity,
+                        onValueChange = {
+                            bgOpacity = it
+                            onUpdateBackground(null, it)
+                        },
+                        valueRange = 0.1f..0.9f
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    pendingRoomRect?.let { (s, e) ->
+        var roomName by remember { mutableStateOf("Room ${rooms.size + 1}") }
+        AlertDialog(
+            onDismissRequest = { pendingRoomRect = null },
+            title = { Text("Name New Room") },
+            text = {
+                OutlinedTextField(value = roomName, onValueChange = { roomName = it }, label = { Text("Room Name") }, singleLine = true)
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onAddRoom(
+                        roomName.ifBlank { "Room" },
+                        minOf(s.x, e.x),
+                        minOf(s.y, e.y),
+                        maxOf(s.x, e.x),
+                        maxOf(s.y, e.y)
+                    )
+                    pendingRoomRect = null
+                }) { Text("Create Room") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRoomRect = null }) { Text("Cancel") } }
+        )
+    }
+
+    pendingAnnotationPoint?.let { pt ->
+        var title by remember { mutableStateOf("") }
+        var body by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingAnnotationPoint = null },
+            title = { Text("Add Structural Annotation") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true)
+                    OutlinedTextField(value = body, onValueChange = { body = it }, label = { Text("Details") })
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (title.isNotBlank()) onAddAnnotation(title.trim(), body.trim(), pt)
+                    pendingAnnotationPoint = null
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { pendingAnnotationPoint = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showCalibrationDialog && calPoints.size >= 2) {
+        var realMeters by remember { mutableStateOf("5.0") }
+        AlertDialog(
+            onDismissRequest = {
+                showCalibrationDialog = false
+                calPoints.clear()
+            },
+            title = { Text("Calibrate Floor Scale") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Straighten, contentDescription = null)
+                    Text("Current distance between Cal 1 & Cal 2: %.2f m".format(calPoints[0].distance2D(calPoints[1])))
+                    OutlinedTextField(
+                        value = realMeters,
+                        onValueChange = { realMeters = it },
+                        label = { Text("Measured Real Distance (m)") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val m = realMeters.toFloatOrNull()
+                    if (m != null && m > 0.1f) {
+                        onCalibrateScale(calPoints[0], calPoints[1], m)
+                    }
+                    showCalibrationDialog = false
+                    calPoints.clear()
+                }) { Text("Apply Scale") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showCalibrationDialog = false
+                    calPoints.clear()
+                }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun LayerToggleRow(label: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = onToggle)
+    }
+}
