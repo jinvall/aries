@@ -213,6 +213,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedCandidateIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedCandidateIds: StateFlow<Set<Long>> = _selectedCandidateIds.asStateFlow()
 
+    private val _selectedWallId = MutableStateFlow<Long?>(null)
+    val selectedWallId: StateFlow<Long?> = _selectedWallId.asStateFlow()
+
+    private val _showTutorial = MutableStateFlow(false)
+    val showTutorial: StateFlow<Boolean> = _showTutorial.asStateFlow()
+    private var initialTutorialChecked = false
+
     private val _canUndo = MutableStateFlow(false)
     val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
 
@@ -350,6 +357,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (_activeEnvironmentId.value == null && s.activeEnvironmentId != null) {
                     selectEnvironment(s.activeEnvironmentId)
                 }
+                if (!initialTutorialChecked) {
+                    initialTutorialChecked = true
+                    if (!s.hasCompletedTutorial) {
+                        _showTutorial.value = true
+                    }
+                }
             }
         }
 
@@ -371,10 +384,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Integrate step detector displacement when walkthrough survey is active
+        // Keep AR/IMU mapping heading synchronized with live compass telemetry
+        viewModelScope.launch {
+            app.sensorEngine.telemetry.collect { tel ->
+                app.arController.updateHeading(tel.headingDeg)
+            }
+        }
+
+        // Integrate step detector displacement for both active survey and IMU corner mapping
         viewModelScope.launch {
             app.sensorEngine.stepDisplacementDelta.collect { delta ->
-                if (delta != null && _scanState.value == ScanSessionState.SCANNING) {
+                val tel = app.sensorEngine.telemetry.value
+                if (app.arController.state.value.trackingActive) {
+                    app.arController.applyImuStep(delta.first, delta.second, tel.headingDeg)
+                }
+                if (_scanState.value == ScanSessionState.SCANNING) {
                     val curr = _handsetPosition.value
                     val floor = floors.value.find { it.id == _activeFloorId.value }
                     val maxX = floor?.widthMeters ?: 25f
@@ -467,10 +491,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setViewMode(mode: SpatialViewMode) { _viewMode.value = mode }
-    fun setActiveTool(tool: FloorPlanTool) { _activeTool.value = tool }
+    fun setActiveTool(tool: FloorPlanTool) {
+        _activeTool.value = tool
+        if (tool != FloorPlanTool.EDIT_WALL) {
+            _selectedWallId.value = null
+        }
+    }
     fun setActiveWallMaterial(mat: WallMaterial) { _activeWallMaterial.value = mat }
+    fun selectWall(wallId: Long?) { _selectedWallId.value = wallId }
     fun updateLayers(transform: (FloorPlanLayerVisibility) -> FloorPlanLayerVisibility) {
         _layers.value = transform(_layers.value)
+    }
+
+    fun openTutorial() { _showTutorial.value = true }
+    fun dismissTutorial(markCompleted: Boolean) {
+        _showTutorial.value = false
+        if (markCompleted) {
+            viewModelScope.launch { settingsStore.setTutorialCompleted(true) }
+        }
     }
 
     fun addWall(start: Coordinate3D, end: Coordinate3D, thicknessM: Float = 0.15f, origin: GeometryOrigin = GeometryOrigin.MANUAL_EDITOR) {
@@ -491,6 +529,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             syncUndoRedoFlags()
+        }
+    }
+
+    fun updateWall(oldWall: WallEntity, newWall: WallEntity) {
+        viewModelScope.launch {
+            repo.updateWall(oldWall, newWall)
+            syncUndoRedoFlags()
+        }
+    }
+
+    fun deleteWall(wall: WallEntity) {
+        viewModelScope.launch {
+            repo.deleteWall(wall)
+            if (_selectedWallId.value == wall.id) _selectedWallId.value = null
+            syncUndoRedoFlags()
+            _statusBanner.value = "Removed wall segment (Undo available)."
+        }
+    }
+
+    fun createQuickRoomBox(roomName: String, widthMeters: Float, heightMeters: Float) {
+        val fid = _activeFloorId.value ?: return
+        val floor = floors.value.find { it.id == fid }
+        val startX = 2.0f
+        val startY = 2.0f
+        val endX = (startX + widthMeters.coerceIn(1.5f, 40f))
+        val endY = (startY + heightMeters.coerceIn(1.5f, 40f))
+        val ch = floor?.ceilingHeightMeters ?: 2.8f
+        val mat = _activeWallMaterial.value
+        viewModelScope.launch {
+            val boxWalls = listOf(
+                WallEntity(floorId = fid, startX = startX, startY = startY, endX = endX, endY = startY, heightMeters = ch, material = mat),
+                WallEntity(floorId = fid, startX = endX, startY = startY, endX = endX, endY = endY, heightMeters = ch, material = mat),
+                WallEntity(floorId = fid, startX = endX, startY = endY, endX = startX, endY = endY, heightMeters = ch, material = mat),
+                WallEntity(floorId = fid, startX = startX, startY = endY, endX = startX, endY = startY, heightMeters = ch, material = mat)
+            )
+            repo.addWallsBatch(boxWalls)
+            repo.addRoom(RoomEntity(floorId = fid, name = roomName.ifBlank { "Room" }, roomType = "Room", minX = startX, minY = startY, maxX = endX, maxY = endY))
+            syncUndoRedoFlags()
+            _activeTool.value = FloorPlanTool.EDIT_WALL
+            _statusBanner.value = "Created %.1fm × %.1fm room perimeter. Drag corners to fine-tune.".format(widthMeters, heightMeters)
         }
     }
 
@@ -1009,11 +1087,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ARCore Mapping helpers
-    fun startArMapping(): Boolean = app.arController.startArSessionIfSupported()
+    // ARCore & IMU Camera-Assisted Mapping helpers
+    fun startArMapping(): Boolean {
+        val started = app.arController.startArSessionIfSupported()
+        if (!started) {
+            val pos = _handsetPosition.value
+            app.arController.startFallbackSession(
+                initialPose = Coordinate3D(pos.x, pos.y, _phoneHeightMeters.value),
+                headingDeg = sensorTelemetry.value.headingDeg
+            )
+        }
+        return started
+    }
+
     fun pollArMapping() = app.arController.pollArFrame()
     fun stopArMapping() = app.arController.stopArSession()
     fun captureArCorner() = app.arController.captureAnchorPoint(app.arController.state.value.currentPose)
+    fun undoArCorner() = app.arController.undoLastCapturedCorner()
+    fun clearArCorners() = app.arController.clearCapturedCorners()
+    fun nudgeArPoseForward(meters: Float) = app.arController.nudgePoseForward(meters, sensorTelemetry.value.headingDeg)
+    fun nudgeArPoseCartesian(dx: Float, dy: Float) = app.arController.nudgePoseCartesian(dx, dy)
+    fun resetArOrigin() {
+        val pos = _handsetPosition.value
+        app.arController.resetPoseOrigin(Coordinate3D(pos.x, pos.y, _phoneHeightMeters.value))
+    }
+
     fun commitArWalls(closeLoop: Boolean) {
         val fid = _activeFloorId.value ?: return
         val built = app.arController.buildWallsFromCapturedCorners(fid, closeLoop)
@@ -1022,7 +1120,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repo.addWallsBatch(built)
                 app.arController.clearCapturedCorners()
                 syncUndoRedoFlags()
-                _statusBanner.value = "Added ${built.size} AR-assisted wall segment(s) to floor plan."
+                _activeTool.value = FloorPlanTool.EDIT_WALL
+                _statusBanner.value = "Built ${built.size} corner-plotted wall(s). Drag handles to fine-tune."
+            }
+        }
+    }
+
+    fun commitDiscoveredPlaneWalls() {
+        val fid = _activeFloorId.value ?: return
+        val built = app.arController.buildWallsFromDiscoveredPlanes(fid)
+        if (built.isNotEmpty()) {
+            viewModelScope.launch {
+                repo.addWallsBatch(built)
+                app.arController.clearDiscoveredWalls()
+                syncUndoRedoFlags()
+                _activeTool.value = FloorPlanTool.EDIT_WALL
+                _statusBanner.value = "Added ${built.size} AR-discovered vertical wall(s) to floor plan."
             }
         }
     }

@@ -16,8 +16,11 @@ import android.os.Bundle
 import androidx.core.content.ContextCompat
 import com.example.domain.model.LiveSensorTelemetry
 import com.example.domain.model.SensorCapabilityStatus
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.cos
 import kotlin.math.pow
@@ -37,8 +40,8 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
     private val _telemetry = MutableStateFlow(LiveSensorTelemetry())
     val telemetry: StateFlow<LiveSensorTelemetry> = _telemetry.asStateFlow()
 
-    private val _stepDisplacementDelta = MutableStateFlow<Pair<Float, Float>?>(null)
-    val stepDisplacementDelta: StateFlow<Pair<Float, Float>?> = _stepDisplacementDelta.asStateFlow()
+    private val _stepDisplacementDelta = MutableSharedFlow<Pair<Float, Float>>(extraBufferCapacity = 32)
+    val stepDisplacementDelta: SharedFlow<Pair<Float, Float>> = _stepDisplacementDelta.asSharedFlow()
 
     private var compassCorrectionDeg: Float = 0f
     private var referencePressureHpa: Float? = null
@@ -173,7 +176,7 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
                 _telemetry.value = _telemetry.value.copy(
                     stepCountSinceReset = _telemetry.value.stepCountSinceReset + 1
                 )
-                _stepDisplacementDelta.value = dx to dy
+                _stepDisplacementDelta.tryEmit(dx to dy)
             }
         }
     }

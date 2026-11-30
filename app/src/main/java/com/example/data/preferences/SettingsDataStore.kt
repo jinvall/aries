@@ -22,7 +22,8 @@ data class AppSettings(
     val wifiScanIntervalSec: Int = 30,
     val bleScanWindowSec: Int = 8,
     val autoRecordOnWalkthrough: Boolean = true,
-    val showDiagnosticNotices: Boolean = true
+    val showDiagnosticNotices: Boolean = true,
+    val hasCompletedTutorial: Boolean = false
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -35,6 +36,7 @@ class SettingsDataStore(private val context: Context) {
         val BLE_WINDOW = intPreferencesKey("ble_window_sec")
         val AUTO_RECORD = booleanPreferencesKey("auto_record_walkthrough")
         val SHOW_DIAGNOSTICS = booleanPreferencesKey("show_diagnostics")
+        val TUTORIAL_COMPLETED = booleanPreferencesKey("tutorial_completed")
     }
 
     val settingsFlow: Flow<AppSettings> = context.rfAtlasDataStore.data.map { prefs ->
@@ -46,7 +48,8 @@ class SettingsDataStore(private val context: Context) {
             wifiScanIntervalSec = prefs[Keys.WIFI_INTERVAL] ?: 30,
             bleScanWindowSec = prefs[Keys.BLE_WINDOW] ?: 8,
             autoRecordOnWalkthrough = prefs[Keys.AUTO_RECORD] ?: true,
-            showDiagnosticNotices = prefs[Keys.SHOW_DIAGNOSTICS] ?: true
+            showDiagnosticNotices = prefs[Keys.SHOW_DIAGNOSTICS] ?: true,
+            hasCompletedTutorial = prefs[Keys.TUTORIAL_COMPLETED] ?: false
         )
     }
 
@@ -76,5 +79,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setAutoRecordOnWalkthrough(enabled: Boolean) {
         context.rfAtlasDataStore.edit { it[Keys.AUTO_RECORD] = enabled }
+    }
+
+    suspend fun setTutorialCompleted(completed: Boolean) {
+        context.rfAtlasDataStore.edit { it[Keys.TUTORIAL_COMPLETED] = completed }
     }
 }

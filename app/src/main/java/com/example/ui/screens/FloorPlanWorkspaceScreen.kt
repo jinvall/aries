@@ -21,13 +21,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +77,7 @@ import com.example.domain.model.WallMaterial
 import com.example.ui.components.EmptyInstrumentState
 import com.example.ui.components.FloorPlanCanvas
 import com.example.ui.components.TelemetryPill
+import kotlin.math.hypot
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,6 +101,7 @@ fun FloorPlanWorkspaceScreen(
     handsetHeadingDeg: Float,
     phoneHeightMeters: Float,
     selectedCandidateIds: Set<Long>,
+    selectedWallId: Long?,
     canUndo: Boolean,
     canRedo: Boolean,
     scanState: ScanSessionState,
@@ -104,6 +111,10 @@ fun FloorPlanWorkspaceScreen(
     onSetWallMaterial: (WallMaterial) -> Unit,
     onUpdateLayers: ((FloorPlanLayerVisibility) -> FloorPlanLayerVisibility) -> Unit,
     onDrawWall: (Coordinate3D, Coordinate3D) -> Unit,
+    onSelectWall: (Long?) -> Unit,
+    onUpdateWall: (WallEntity, WallEntity) -> Unit,
+    onDeleteWall: (WallEntity) -> Unit,
+    onCreateQuickRoomBox: (String, Float, Float) -> Unit,
     onAddRoom: (String, Float, Float, Float, Float) -> Unit,
     onAddDoor: (Coordinate3D) -> Unit,
     onAddWindow: (Coordinate3D) -> Unit,
@@ -131,12 +142,16 @@ fun FloorPlanWorkspaceScreen(
     var showLayersSheet by remember { mutableStateOf(false) }
     var floorMenuOpen by remember { mutableStateOf(false) }
     var materialMenuOpen by remember { mutableStateOf(false) }
+    var editWallMaterialMenuOpen by remember { mutableStateOf(false) }
+    var showQuickRoomDialog by remember { mutableStateOf(false) }
 
     var pendingRoomRect by remember { mutableStateOf<Pair<Coordinate3D, Coordinate3D>?>(null) }
     var pendingAnnotationPoint by remember { mutableStateOf<Coordinate3D?>(null) }
     val calPoints = remember { mutableStateListOf<Coordinate3D>() }
     var showCalibrationDialog by remember { mutableStateOf(false) }
     var bgOpacity by remember(activeFloor.id) { mutableFloatStateOf(activeFloor.backgroundOpacity) }
+
+    val selectedWall = remember(walls, selectedWallId) { walls.find { it.id == selectedWallId } }
 
     // Zero-permission Android Photo Picker for reference floor-plan image import
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -188,9 +203,18 @@ fun FloorPlanWorkspaceScreen(
             IconButton(onClick = { showLayersSheet = true }, modifier = Modifier.testTag("layers_button")) {
                 Icon(Icons.Default.Layers, contentDescription = "Map Layers")
             }
-            IconButton(onClick = onOpenCameraMapping, modifier = Modifier.testTag("camera_mapping_button")) {
-                Icon(Icons.Default.CameraAlt, contentDescription = "Camera/AR Mapping")
-            }
+            AssistChip(
+                onClick = onOpenCameraMapping,
+                leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
+                label = { Text("Auto-Plot") },
+                modifier = Modifier.testTag("camera_mapping_button")
+            )
+            AssistChip(
+                onClick = { showQuickRoomDialog = true },
+                leadingIcon = { Icon(Icons.Default.CheckBoxOutlineBlank, contentDescription = null) },
+                label = { Text("Room Box") },
+                modifier = Modifier.testTag("quick_room_box_button")
+            )
             IconButton(
                 onClick = {
                     photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -215,6 +239,7 @@ fun FloorPlanWorkspaceScreen(
             listOf(
                 FloorPlanTool.SELECT to "Select / Pan",
                 FloorPlanTool.DRAW_WALL to "Wall",
+                FloorPlanTool.EDIT_WALL to "Edit Wall",
                 FloorPlanTool.ADD_ROOM to "Room",
                 FloorPlanTool.ADD_DOOR to "Door",
                 FloorPlanTool.ADD_WINDOW to "Window",
@@ -265,6 +290,67 @@ fun FloorPlanWorkspaceScreen(
             TelemetryPill("SURVEY PTS", surveyPositions.size.toString())
         }
 
+        // Selected Wall Fine-Tuning Inspector Bar
+        if (activeTool == FloorPlanTool.EDIT_WALL) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+            ) {
+                if (selectedWall == null) {
+                    Text(
+                        text = "Edit Wall mode: Tap a wall to edit its material/delete it, or drag any corner handle (auto-snaps to corners).",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                } else {
+                    val lenM = hypot(selectedWall.endX - selectedWall.startX, selectedWall.endY - selectedWall.startY)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Wall #${selectedWall.id} (%.2f m)".format(lenM),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Box {
+                            OutlinedButton(onClick = { editWallMaterialMenuOpen = true }) {
+                                Text(selectedWall.material.label)
+                            }
+                            DropdownMenu(
+                                expanded = editWallMaterialMenuOpen,
+                                onDismissRequest = { editWallMaterialMenuOpen = false }
+                            ) {
+                                WallMaterial.entries.forEach { mat ->
+                                    DropdownMenuItem(
+                                        text = { Text("${mat.label} (-${mat.attenuationDb24Ghz}dB)") },
+                                        onClick = {
+                                            editWallMaterialMenuOpen = false
+                                            onUpdateWall(selectedWall, selectedWall.copy(material = mat))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onDeleteWall(selectedWall) },
+                            modifier = Modifier.testTag("delete_selected_wall_button")
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete Wall")
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete")
+                        }
+                        TextButton(onClick = { onSelectWall(null) }) {
+                            Text("Done")
+                        }
+                    }
+                }
+            }
+        }
+
         // Interactive 2D / 2.5D Canvas
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             FloorPlanCanvas(
@@ -285,6 +371,7 @@ fun FloorPlanWorkspaceScreen(
                 handsetHeadingDeg = handsetHeadingDeg,
                 phoneHeightMeters = phoneHeightMeters,
                 selectedCandidateIds = selectedCandidateIds,
+                selectedWallId = selectedWallId,
                 calibrationPoints = calPoints.toList(),
                 onTapWorld = { worldPt ->
                     when (activeTool) {
@@ -306,9 +393,66 @@ fun FloorPlanWorkspaceScreen(
                 onDrawWallComplete = onDrawWall,
                 onAddRoomRect = { s, e -> pendingRoomRect = s to e },
                 onSelectCandidate = onSelectCandidate,
-                onDragCandidate = onDragCandidate
+                onDragCandidate = onDragCandidate,
+                onSelectWall = onSelectWall,
+                onCommitWallEdit = onUpdateWall
             )
         }
+    }
+
+    // Quick Room Box Generator Dialog
+    if (showQuickRoomDialog) {
+        var roomName by remember { mutableStateOf("Room ${rooms.size + 1}") }
+        var widthStr by remember { mutableStateOf("5.0") }
+        var lengthStr by remember { mutableStateOf("4.0") }
+        AlertDialog(
+            onDismissRequest = { showQuickRoomDialog = false },
+            title = { Text("Quick Room Perimeter") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Creates 4 connected walls with corner handles ready to drag & fine-tune.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = roomName,
+                        onValueChange = { roomName = it },
+                        label = { Text("Room Name") },
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = widthStr,
+                            onValueChange = { widthStr = it },
+                            label = { Text("Width (m)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = lengthStr,
+                            onValueChange = { lengthStr = it },
+                            label = { Text("Length (m)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val w = widthStr.toFloatOrNull() ?: 5.0f
+                        val l = lengthStr.toFloatOrNull() ?: 4.0f
+                        onCreateQuickRoomBox(roomName, w, l)
+                        showQuickRoomDialog = false
+                    },
+                    modifier = Modifier.testTag("confirm_quick_room_button")
+                ) { Text("Create Room Box") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuickRoomDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     // Independent Map Layers Bottom Sheet

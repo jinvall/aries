@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DevicesOther
 import androidx.compose.material.icons.filled.Explore
@@ -57,6 +58,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.CameraMappingDialog
 import com.example.ui.components.DeviceInspectorSheet
+import com.example.ui.components.TutorialOverlayDialog
 import com.example.ui.screens.AnomaliesScreen
 import com.example.ui.screens.DevicesScreen
 import com.example.ui.screens.FloorPlanWorkspaceScreen
@@ -130,6 +132,8 @@ fun RfAtlasApp(viewModel: MainViewModel) {
     val activeWallMaterial by viewModel.activeWallMaterial.collectAsStateWithLifecycle()
     val layers by viewModel.layers.collectAsStateWithLifecycle()
     val selectedCandidateIds by viewModel.selectedCandidateIds.collectAsStateWithLifecycle()
+    val selectedWallId by viewModel.selectedWallId.collectAsStateWithLifecycle()
+    val showTutorial by viewModel.showTutorial.collectAsStateWithLifecycle()
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
 
@@ -239,6 +243,16 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                             }
                         },
                         actions = {
+                            IconButton(
+                                onClick = viewModel::openTutorial,
+                                modifier = Modifier.testTag("tutorial_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                                    contentDescription = "Interactive Tutorial",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             if (!useRail) {
                                 ALL_DESTINATIONS.filter { !it.primaryBar }.forEach { item ->
                                     IconButton(
@@ -362,6 +376,7 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                                     handsetHeadingDeg = sensorTelemetry.headingDeg,
                                     phoneHeightMeters = phoneHeightMeters,
                                     selectedCandidateIds = selectedCandidateIds,
+                                    selectedWallId = selectedWallId,
                                     canUndo = canUndo,
                                     canRedo = canRedo,
                                     scanState = scanState,
@@ -371,6 +386,10 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                                     onSetWallMaterial = viewModel::setActiveWallMaterial,
                                     onUpdateLayers = viewModel::updateLayers,
                                     onDrawWall = { s, e -> viewModel.addWall(s, e) },
+                                    onSelectWall = viewModel::selectWall,
+                                    onUpdateWall = viewModel::updateWall,
+                                    onDeleteWall = viewModel::deleteWall,
+                                    onCreateQuickRoomBox = viewModel::createQuickRoomBox,
                                     onAddRoom = { name, minX, minY, maxX, maxY ->
                                         viewModel.addRoom(name, minX, minY, maxX, maxY)
                                     },
@@ -548,7 +567,8 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                                     onWifiIntervalChange = viewModel::setWifiInterval,
                                     onUpdateCalibration = viewModel::updateCalibration,
                                     onImportOuiText = viewModel::importOuiRegistry,
-                                    onRefreshDiagnostics = viewModel::refreshDiagnostics
+                                    onRefreshDiagnostics = viewModel::refreshDiagnostics,
+                                    onOpenTutorial = viewModel::openTutorial
                                 )
                             }
                         }
@@ -609,7 +629,7 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                 )
             }
 
-            // CameraX + Optional ARCore Mapping & Optical Inspection Dialog
+            // CameraX + Optional ARCore / IMU Mapping & Optical Inspection Dialog
             if (showCameraDialog) {
                 CameraMappingDialog(
                     arState = arMappingState,
@@ -620,9 +640,29 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                     onPollAr = viewModel::pollArMapping,
                     onStopAr = viewModel::stopArMapping,
                     onCaptureCorner = viewModel::captureArCorner,
+                    onUndoCorner = viewModel::undoArCorner,
+                    onClearCorners = viewModel::clearArCorners,
+                    onNudgeForward = viewModel::nudgeArPoseForward,
+                    onNudgeCartesian = viewModel::nudgeArPoseCartesian,
+                    onResetOrigin = viewModel::resetArOrigin,
                     onCommitWalls = viewModel::commitArWalls,
+                    onAcceptDiscoveredWalls = viewModel::commitDiscoveredPlaneWalls,
                     onLogOpticalFinding = viewModel::logOpticalAnnotation,
                     onDismiss = { showCameraDialog = false }
+                )
+            }
+
+            // Interactive Guided Tutorial Mode
+            if (showTutorial) {
+                TutorialOverlayDialog(
+                    onNavigateAndClose = { route, openCamera ->
+                        navigateTo(route)
+                        if (openCamera) {
+                            isOpticalDialogMode = false
+                            showCameraDialog = true
+                        }
+                    },
+                    onDismiss = viewModel::dismissTutorial
                 )
             }
         }

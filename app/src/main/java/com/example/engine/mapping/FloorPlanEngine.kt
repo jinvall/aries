@@ -8,11 +8,13 @@ import com.example.data.db.entities.WindowEntity
 import com.example.domain.model.Coordinate3D
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.round
 import kotlin.math.sin
 
 sealed interface FloorPlanAction {
     data class AddWall(val wall: WallEntity) : FloorPlanAction
     data class RemoveWall(val wall: WallEntity) : FloorPlanAction
+    data class UpdateWall(val oldWall: WallEntity, val newWall: WallEntity) : FloorPlanAction
     data class AddRoom(val room: RoomEntity) : FloorPlanAction
     data class RemoveRoom(val room: RoomEntity) : FloorPlanAction
     data class AddDoor(val door: DoorEntity) : FloorPlanAction
@@ -32,7 +34,7 @@ sealed interface FloorPlanAction {
 
 /**
  * Pure spatial geometry, coordinate transform, wall-attenuation raycast,
- * 2.5D projection, and Undo/Redo stack engine (Sections 4 & 5).
+ * 2.5D projection, snapping, hit-testing, and Undo/Redo stack engine (Sections 4 & 5).
  */
 class FloorPlanEngine {
 
@@ -106,6 +108,73 @@ class FloorPlanEngine {
 
     fun wallLengthMeters(wall: WallEntity): Float =
         hypot(wall.endX - wall.startX, wall.endY - wall.startY)
+
+    /**
+     * Snaps a world point to the nearest existing wall corner within [vertexSnapRadiusMeters]
+     * so multi-wall rooms close seamlessly; otherwise snaps to [gridStepMeters] (default 0.25m).
+     */
+    fun snapToNearbyVertexOrGrid(
+        point: Coordinate3D,
+        walls: List<WallEntity>,
+        excludeWallId: Long? = null,
+        gridStepMeters: Float = 0.25f,
+        vertexSnapRadiusMeters: Float = 0.35f
+    ): Pair<Coordinate3D, Boolean> {
+        var bestVertex: Coordinate3D? = null
+        var bestDist = vertexSnapRadiusMeters
+        for (w in walls) {
+            if (excludeWallId != null && w.id == excludeWallId) continue
+            val s = Coordinate3D(w.startX, w.startY, point.z)
+            val d1 = point.distance2D(s)
+            if (d1 <= bestDist) {
+                bestDist = d1
+                bestVertex = s
+            }
+            val e = Coordinate3D(w.endX, w.endY, point.z)
+            val d2 = point.distance2D(e)
+            if (d2 <= bestDist) {
+                bestDist = d2
+                bestVertex = e
+            }
+        }
+        if (bestVertex != null) return bestVertex to true
+
+        val gx = round(point.x / gridStepMeters) * gridStepMeters
+        val gy = round(point.y / gridStepMeters) * gridStepMeters
+        return point.copy(x = gx, y = gy) to false
+    }
+
+    fun nearestWallHit(
+        point: Coordinate3D,
+        walls: List<WallEntity>,
+        maxDistanceMeters: Float = 0.45f
+    ): WallEntity? {
+        var best: WallEntity? = null
+        var bestDist = maxDistanceMeters
+        for (w in walls) {
+            val d = pointToSegmentDistance(point.x, point.y, w.startX, w.startY, w.endX, w.endY)
+            if (d <= bestDist) {
+                bestDist = d
+                best = w
+            }
+        }
+        return best
+    }
+
+    fun pointToSegmentDistance(
+        px: Float, py: Float,
+        ax: Float, ay: Float,
+        bx: Float, by: Float
+    ): Float {
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        if (lenSq < 1e-6f) return hypot(px - ax, py - ay)
+        val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0f, 1f)
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return hypot(px - projX, py - projY)
+    }
 
     fun scaleCalibrationFactor(
         pointA: Coordinate3D,

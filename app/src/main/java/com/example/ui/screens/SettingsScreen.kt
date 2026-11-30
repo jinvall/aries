@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -62,7 +63,8 @@ fun SettingsScreen(
     onWifiIntervalChange: (Int) -> Unit,
     onUpdateCalibration: (CalibrationSettingsEntity) -> Unit,
     onImportOuiText: (String) -> Unit,
-    onRefreshDiagnostics: () -> Unit
+    onRefreshDiagnostics: () -> Unit,
+    onOpenTutorial: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -165,6 +167,18 @@ fun SettingsScreen(
                         valueRange = 10f..120f,
                         onValueChangeFinished = { onWifiIntervalChange(wifiIntervalSlider.toInt()) }
                     )
+
+                    OutlinedButton(
+                        onClick = onOpenTutorial,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("settings_launch_tutorial_button")
+                    ) {
+                        Icon(Icons.Default.School, contentDescription = "Launch Interactive Tutorial")
+                        Spacer(Modifier.width(6.dp))
+                        Text("Launch Interactive Tutorial")
+                    }
                 }
             }
         }

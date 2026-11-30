@@ -28,6 +28,7 @@ enum class WallMaterial(val label: String, val attenuationDb24Ghz: Float, val at
 enum class FloorPlanTool {
     SELECT,
     DRAW_WALL,
+    EDIT_WALL,
     ADD_ROOM,
     ADD_DOOR,
     ADD_WINDOW,
