@@ -43,7 +43,12 @@ data class LiveSensorTelemetry(
     val stepCountSinceReset: Int = 0,
     val gnssLat: Double? = null,
     val gnssLon: Double? = null,
-    val gnssAccuracyM: Float? = null
+    val gnssAccuracyM: Float? = null,
+    val cameraDownTiltDeg: Float = 0f,
+    val cameraHeadingDeg: Float = 0f,
+    val opticalFloorDistanceM: Float? = null,
+    val opticalAimEastM: Float? = null,
+    val opticalAimNorthM: Float? = null
 )
 
 data class AcousticSpectrumSnapshot(

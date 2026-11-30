@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -31,8 +32,11 @@ import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -43,7 +47,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,6 +69,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -88,15 +97,18 @@ import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import kotlin.math.max
 
+private enum class CameraMappingTab(val label: String) {
+    TAPE_MEASURE("Camera Tape Measure"),
+    PERIMETER_WALK("Perimeter Walk")
+}
+
 /**
- * Live CameraX + Optional ARCore Floor-Plan Corner & Auto-Wall Discovery + Optical Inspection Dialog
- * (Sections 4.1, 17.2, 17.3).
+ * Phone-Only Camera Tape Measure, ARCore Vertical-Plane / Corner Plotter & Optical Inspection Dialog.
  *
- * Supports:
- * - ARCore Visual-Inertial tracking + Vertical Plane Auto-Wall Discovery (when ARCore APK is supported).
- * - CameraX + IMU Step/Compass Fallback + Manual Directional Nudge Pad (works on all handsets/emulators,
- *   even without camera permission if user opts for Sensor-Only mode).
- * - Live 2D Perimeter Mini-Map showing captured corners, edge lengths, auto-discovered walls, and cursor pose.
+ * - Camera Tape Measure: Aims viewport center crosshair at floor/baseboard via ARCore 3D Plane `hitTest`
+ *   (on ARCore devices) or CameraX + IMU RotationVector optical floor-plane raycast (`h / tan(tilt)`)
+ *   on standard Android handsets so users measure Room Width × Length with zero extra tools.
+ * - Perimeter Walk: Corner plotter mini-map + step/compass & nudge pad + AR vertical wall acceptance.
  */
 @Composable
 fun CameraMappingDialog(
@@ -104,9 +116,18 @@ fun CameraMappingDialog(
     opticalState: OpticalInspectionState,
     opticalAnalyzer: OpticalInspectionAnalyzer,
     isOpticalMode: Boolean,
+    nextRoomIndex: Int = 1,
     onStartAr: () -> Boolean,
     onPollAr: () -> Unit,
     onStopAr: () -> Unit,
+    onUpdateViewport: (Int, Int) -> Unit,
+    onSetCameraHoldHeight: (Float) -> Unit,
+    onPinMeasureA: () -> Unit,
+    onPinMeasureB: (assignToWidth: Boolean?) -> Unit,
+    onCaptureFromFeet: (assignToWidth: Boolean?) -> Unit,
+    onClearMeasure: () -> Unit,
+    onCreateMeasuredRoom: (roomName: String, widthM: Float, lengthM: Float) -> Unit,
+    onBuildMeasuredWall: (lengthM: Float) -> Unit,
     onCaptureCorner: () -> Unit,
     onUndoCorner: () -> Unit,
     onClearCorners: () -> Unit,
@@ -127,7 +148,24 @@ fun CameraMappingDialog(
         )
     }
     var useSensorOnlyFallback by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(CameraMappingTab.TAPE_MEASURE) }
     var closeLoop by remember { mutableStateOf(true) }
+
+    var roomName by remember(nextRoomIndex) { mutableStateOf("Room $nextRoomIndex") }
+    var widthInput by remember { mutableStateOf("4.50") }
+    var lengthInput by remember { mutableStateOf("3.50") }
+
+    // Sync camera-captured Width/Length straight into editable fields
+    LaunchedEffect(arState.measuredWidthMeters) {
+        arState.measuredWidthMeters?.let { w ->
+            widthInput = "%.2f".format(w)
+        }
+    }
+    LaunchedEffect(arState.measuredLengthMeters) {
+        arState.measuredLengthMeters?.let { l ->
+            lengthInput = "%.2f".format(l)
+        }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCameraPerm = granted
@@ -135,10 +173,7 @@ fun CameraMappingDialog(
 
     LaunchedEffect(hasCameraPerm, useSensorOnlyFallback, isOpticalMode) {
         if (!isOpticalMode && (hasCameraPerm || useSensorOnlyFallback)) {
-            val arStarted = if (hasCameraPerm) onStartAr() else {
-                onStartAr() // automatically initializes IMU fallback if ARCore isn't running
-                false
-            }
+            val arStarted = onStartAr()
             if (arStarted) {
                 while (true) {
                     onPollAr()
@@ -172,19 +207,32 @@ fun CameraMappingDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isOpticalMode) "Optical Specular / LED Inspection" else "Automated Corner & Wall Mapping",
+                            text = if (isOpticalMode) "Optical Specular / LED Inspection" else "Camera Measure & Auto-Plot",
                             style = MaterialTheme.typography.titleLarge
                         )
                         if (!isOpticalMode) {
                             Text(
-                                text = arState.poseSourceLabel,
+                                text = if (activeTab == CameraMappingTab.TAPE_MEASURE) arState.measureSourceLabel else arState.poseSourceLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (arState.arCoreAvailable) SignalStrongEmerald else AmberTertiary
+                                color = if (arState.arCoreAvailable) SignalStrongEmerald else CyanPrimary
                             )
                         }
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.testTag("close_camera_mapping_button")) {
                         Icon(Icons.Default.Close, contentDescription = "Close camera mapping")
+                    }
+                }
+
+                if (!isOpticalMode && (hasCameraPerm || useSensorOnlyFallback)) {
+                    TabRow(selectedTabIndex = activeTab.ordinal) {
+                        CameraMappingTab.entries.forEach { tab ->
+                            Tab(
+                                selected = activeTab == tab,
+                                onClick = { activeTab = tab },
+                                text = { Text(tab.label, maxLines = 1) },
+                                modifier = Modifier.testTag("camera_tab_${tab.name.lowercase()}")
+                            )
+                        }
                     }
                 }
 
@@ -202,7 +250,7 @@ fun CameraMappingDialog(
                             text = if (isOpticalMode) {
                                 "Camera access is needed for live optical lens/LED glint inspection."
                             } else {
-                                "Grant Camera permission for ARCore Visual-Inertial + CameraX wall discovery, or continue with Sensor IMU + Step Nudge mode."
+                                "Grant Camera permission to aim and measure room dimensions directly from baseboard angles, or continue with Sensor-Only mode."
                             },
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -221,17 +269,18 @@ fun CameraMappingDialog(
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.DirectionsWalk, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Use IMU Step / Compass Mode (No Camera)")
+                                Text("Use Sensor / IMU Mode (No Camera)")
                             }
                         }
                     }
                 } else {
-                    // Camera Viewfinder (if camera permission granted) + Status Overlay
+                    // CameraX Viewfinder + Optical Crosshair / Hotspots Overlay
                     if (hasCameraPerm) {
                         Box(
                             modifier = Modifier
-                                .weight(if (isOpticalMode) 1f else 0.44f)
+                                .weight(if (isOpticalMode) 1f else 0.42f)
                                 .fillMaxWidth()
+                                .onSizeChanged { sz -> onUpdateViewport(sz.width, sz.height) }
                         ) {
                             val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
                             AndroidView(
@@ -269,11 +318,31 @@ fun CameraMappingDialog(
                                         drawCircle(color = Color.Yellow, radius = 22f, center = c, style = Stroke(width = 3f))
                                     }
                                 }
+                            } else if (activeTab == CameraMappingTab.TAPE_MEASURE) {
+                                // Laser Aim Crosshair Reticle
+                                val hasValidFloorHit = arState.liveAimDistanceFromPhoneM != null
+                                val reticleColor = if (hasValidFloorHit) CyanPrimary else AmberTertiary
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val cx = size.width / 2f
+                                    val cy = size.height / 2f
+                                    drawCircle(
+                                        color = reticleColor,
+                                        radius = 28f,
+                                        center = Offset(cx, cy),
+                                        style = Stroke(width = 3f)
+                                    )
+                                    drawCircle(color = reticleColor, radius = 4.5f, center = Offset(cx, cy))
+                                    drawLine(reticleColor, Offset(cx - 46f, cy), Offset(cx - 16f, cy), strokeWidth = 2.5f)
+                                    drawLine(reticleColor, Offset(cx + 16f, cy), Offset(cx + 46f, cy), strokeWidth = 2.5f)
+                                    drawLine(reticleColor, Offset(cx, cy - 46f), Offset(cx, cy - 16f), strokeWidth = 2.5f)
+                                    drawLine(reticleColor, Offset(cx, cy + 16f), Offset(cx, cy + 46f), strokeWidth = 2.5f)
+                                }
                             }
 
+                            // Top-Left Live HUD
                             Surface(
                                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
-                                color = Color.Black.copy(alpha = 0.68f),
+                                color = Color.Black.copy(alpha = 0.70f),
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Column(modifier = Modifier.padding(8.dp)) {
@@ -285,6 +354,25 @@ fun CameraMappingDialog(
                                         )
                                         Text(
                                             text = opticalState.disclaimer,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White
+                                        )
+                                    } else if (activeTab == CameraMappingTab.TAPE_MEASURE) {
+                                        val aimDistText = arState.liveAimDistanceFromPhoneM?.let {
+                                            "Aim Dist: %.2f m".format(it)
+                                        } ?: "Tilt camera slightly down toward floor baseboard (%.0f°)".format(arState.cameraDownTiltDeg)
+                                        Text(
+                                            text = aimDistText,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (arState.liveAimDistanceFromPhoneM != null) CyanPrimary else AmberTertiary
+                                        )
+                                        val spanText = arState.liveSpanABMeters?.let {
+                                            "Span A→B: %.2f m".format(it)
+                                        } ?: "Point A: ${if (arState.measurePointA != null) "Pinned" else "Not set"} | Tilt %.0f° | Hdg %.0f°".format(
+                                            arState.cameraDownTiltDeg, arState.currentHeadingDeg
+                                        )
+                                        Text(
+                                            text = spanText,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = Color.White
                                         )
@@ -311,10 +399,172 @@ fun CameraMappingDialog(
                         }
                     }
 
-                    if (!isOpticalMode) {
+                    if (!isOpticalMode && activeTab == CameraMappingTab.TAPE_MEASURE) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(if (hasCameraPerm) 0.58f else 1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Clear 2-Step Instructions Card
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Phone-Only Tape Measure: Aim crosshair at the floor baseboard. Either pin Corner A → pan to Corner B → Lock Width/Length, OR stand against one wall, aim at the opposite baseboard, and tap Feet → Width / Length.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+
+                            // Camera Hold Height Calibration Slider
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Hold Height: %.2fm".format(arState.cameraHoldHeightMeters),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.width(116.dp)
+                                )
+                                Slider(
+                                    value = arState.cameraHoldHeightMeters,
+                                    onValueChange = onSetCameraHoldHeight,
+                                    valueRange = 0.9f..1.9f,
+                                    modifier = Modifier.weight(1f).testTag("camera_hold_height_slider")
+                                )
+                                AssistChip(
+                                    onClick = { onSetCameraHoldHeight(1.35f) },
+                                    label = { Text("1.35m") }
+                                )
+                            }
+
+                            // 2-Corner Pinning Row (from 1 spot)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onPinMeasureA,
+                                    enabled = arState.liveAimFloorPoint != null,
+                                    modifier = Modifier.height(48.dp).testTag("pin_measure_a_button")
+                                ) {
+                                    Icon(Icons.Default.MyLocation, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (arState.measurePointA != null) "Re-Pin A" else "1. Pin Pt A")
+                                }
+                                FilledTonalButton(
+                                    onClick = { onPinMeasureB(true) },
+                                    enabled = arState.measurePointA != null && arState.liveAimFloorPoint != null,
+                                    modifier = Modifier.height(48.dp).testTag("pin_b_width_button")
+                                ) {
+                                    Text("2. Pt B → Width")
+                                }
+                                FilledTonalButton(
+                                    onClick = { onPinMeasureB(false) },
+                                    enabled = arState.measurePointA != null && arState.liveAimFloorPoint != null,
+                                    modifier = Modifier.height(48.dp).testTag("pin_b_length_button")
+                                ) {
+                                    Text("2. Pt B → Length")
+                                }
+                                if (arState.measurePointA != null) {
+                                    TextButton(onClick = onClearMeasure, modifier = Modifier.height(48.dp)) {
+                                        Text("Reset Pts")
+                                    }
+                                }
+                            }
+
+                            // Wall-to-Wall From Feet Row
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onCaptureFromFeet(true) },
+                                    enabled = arState.liveAimDistanceFromPhoneM != null,
+                                    modifier = Modifier.height(48.dp).testTag("feet_to_width_button")
+                                ) {
+                                    Icon(Icons.Default.Straighten, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Feet → Width")
+                                }
+                                OutlinedButton(
+                                    onClick = { onCaptureFromFeet(false) },
+                                    enabled = arState.liveAimDistanceFromPhoneM != null,
+                                    modifier = Modifier.height(48.dp).testTag("feet_to_length_button")
+                                ) {
+                                    Icon(Icons.Default.Straighten, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Feet → Length")
+                                }
+                                val spanForWall = arState.liveSpanABMeters ?: arState.liveAimDistanceFromPhoneM
+                                OutlinedButton(
+                                    onClick = {
+                                        if (spanForWall != null) {
+                                            onBuildMeasuredWall(spanForWall)
+                                            onDismiss()
+                                        }
+                                    },
+                                    enabled = spanForWall != null && spanForWall >= 0.3f,
+                                    modifier = Modifier.height(48.dp).testTag("add_measured_wall_button")
+                                ) {
+                                    Text(if (spanForWall != null) "+ Wall (%.2fm)".format(spanForWall) else "+ Wall")
+                                }
+                            }
+
+                            // Room Name + Editable Measured Width / Length Fields
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = roomName,
+                                    onValueChange = { roomName = it },
+                                    label = { Text("Room Name") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.2f).testTag("measured_room_name_input")
+                                )
+                                OutlinedTextField(
+                                    value = widthInput,
+                                    onValueChange = { widthInput = it },
+                                    label = { Text("Width (m)") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("measured_width_input")
+                                )
+                                OutlinedTextField(
+                                    value = lengthInput,
+                                    onValueChange = { lengthInput = it },
+                                    label = { Text("Length (m)") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("measured_length_input")
+                                )
+                            }
+
+                            val parsedW = widthInput.toFloatOrNull() ?: 4.5f
+                            val parsedL = lengthInput.toFloatOrNull() ?: 3.5f
+                            Button(
+                                onClick = {
+                                    onCreateMeasuredRoom(roomName, parsedW, parsedL)
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("create_measured_room_button")
+                            ) {
+                                Icon(Icons.Default.CheckBoxOutlineBlank, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Create Room Box (%.2fm × %.2fm)".format(parsedW, parsedL))
+                            }
+                        }
+                    } else if (!isOpticalMode && activeTab == CameraMappingTab.PERIMETER_WALK) {
                         Spacer(Modifier.height(8.dp))
 
-                        // How-to workflow guide strip
                         Card(
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
@@ -322,7 +572,7 @@ fun CameraMappingDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "Corner Plotter: Stand at Corner 1 → Mark Corner → walk wall to next corner (steps track via IMU/AR) → Mark Corner → Build Walls. You can drag any wall handle afterward to fine-tune.",
+                                text = "Perimeter Walk: Stand at Corner 1 → Mark Corner → walk along wall (IMU/AR tracks steps) → Mark Corner → Build Walls.",
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
@@ -330,10 +580,9 @@ fun CameraMappingDialog(
 
                         Spacer(Modifier.height(8.dp))
 
-                        // Live 2D Perimeter Mini-Map Preview
                         Box(
                             modifier = Modifier
-                                .weight(if (hasCameraPerm) 0.56f else 1f)
+                                .weight(if (hasCameraPerm) 0.58f else 1f)
                                 .fillMaxWidth()
                                 .background(MaterialTheme.colorScheme.background, RoundedCornerShape(12.dp))
                                 .padding(4.dp)
@@ -360,7 +609,6 @@ fun CameraMappingDialog(
 
                         Spacer(Modifier.height(8.dp))
 
-                        // Step / Nudge Pad (helpful when stationary, on emulators, or for exact meter increments)
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -371,22 +619,10 @@ fun CameraMappingDialog(
                                 label = { Text("+1m Ahead") },
                                 modifier = Modifier.testTag("nudge_forward_1m_button")
                             )
-                            AssistChip(
-                                onClick = { onNudgeCartesian(1.0f, 0f) },
-                                label = { Text("+1m E") }
-                            )
-                            AssistChip(
-                                onClick = { onNudgeCartesian(-1.0f, 0f) },
-                                label = { Text("+1m W") }
-                            )
-                            AssistChip(
-                                onClick = { onNudgeCartesian(0f, -1.0f) },
-                                label = { Text("+1m N") }
-                            )
-                            AssistChip(
-                                onClick = { onNudgeCartesian(0f, 1.0f) },
-                                label = { Text("+1m S") }
-                            )
+                            AssistChip(onClick = { onNudgeCartesian(1.0f, 0f) }, label = { Text("+1m E") })
+                            AssistChip(onClick = { onNudgeCartesian(-1.0f, 0f) }, label = { Text("+1m W") })
+                            AssistChip(onClick = { onNudgeCartesian(0f, -1.0f) }, label = { Text("+1m N") })
+                            AssistChip(onClick = { onNudgeCartesian(0f, 1.0f) }, label = { Text("+1m S") })
                             FilterChip(
                                 selected = closeLoop,
                                 onClick = { closeLoop = !closeLoop },
@@ -398,7 +634,6 @@ fun CameraMappingDialog(
                             }
                         }
 
-                        // Accept AR-Discovered Vertical Walls when detected
                         if (arState.autoDiscoveredWalls.isNotEmpty()) {
                             Spacer(Modifier.height(6.dp))
                             Button(
@@ -413,7 +648,6 @@ fun CameraMappingDialog(
 
                         Spacer(Modifier.height(8.dp))
 
-                        // Primary Corner Capture & Build Action Row
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -505,7 +739,6 @@ private fun CornerMiniMapCanvas(
             y = padY + (c.y - minY) * scale
         )
 
-        // Background 1m grid
         val startGridX = kotlin.math.floor(minX.toDouble()).toInt()
         val endGridX = kotlin.math.ceil(maxX.toDouble()).toInt()
         val startGridY = kotlin.math.floor(minY.toDouble()).toInt()
@@ -519,7 +752,6 @@ private fun CornerMiniMapCanvas(
             drawLine(gridColor, Offset(0f, sy), Offset(size.width, sy), strokeWidth = 1f)
         }
 
-        // Auto-discovered AR vertical wall candidates (dashed cyan)
         discoveredWalls.forEach { dw ->
             val a = toPt(dw.start)
             val b = toPt(dw.end)
@@ -538,7 +770,6 @@ private fun CornerMiniMapCanvas(
             )
         }
 
-        // Captured perimeter segments
         for (i in 0 until corners.size - 1) {
             val a = toPt(corners[i])
             val b = toPt(corners[i + 1])
@@ -563,7 +794,6 @@ private fun CornerMiniMapCanvas(
             )
         }
 
-        // Live rubber-band line from last corner to current pose
         if (corners.isNotEmpty()) {
             val lastPt = toPt(corners.last())
             val curPt = toPt(currentPose)
@@ -576,7 +806,6 @@ private fun CornerMiniMapCanvas(
             )
         }
 
-        // Numbered corner vertices
         corners.forEachIndexed { idx, c ->
             val p = toPt(c)
             drawCircle(color = Color.White, radius = 9f, center = p)
@@ -589,7 +818,6 @@ private fun CornerMiniMapCanvas(
             )
         }
 
-        // Live current pose cursor + compass heading cone
         val cur = toPt(currentPose)
         rotate(degrees = headingDeg, pivot = cur) {
             val cone = Path().apply {

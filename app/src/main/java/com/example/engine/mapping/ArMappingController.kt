@@ -6,6 +6,7 @@ import android.os.Build
 import com.example.data.db.entities.WallEntity
 import com.example.domain.model.Coordinate3D
 import com.example.domain.model.GeometryOrigin
+import com.example.domain.model.LiveSensorTelemetry
 import com.example.domain.model.WallMaterial
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
@@ -42,19 +43,30 @@ data class ArMappingState(
     val stepCountInSession: Int = 0,
     val estimatedDriftMeters: Float = 0.05f,
     val capturedCorners: List<Coordinate3D> = emptyList(),
-    val autoDiscoveredWalls: List<DiscoveredWallCandidate> = emptyList()
+    val autoDiscoveredWalls: List<DiscoveredWallCandidate> = emptyList(),
+    // Camera Tape Measure state (ARCore hitTest or Optical Floor-Plane Trig)
+    val cameraHoldHeightMeters: Float = 1.35f,
+    val cameraDownTiltDeg: Float = 0f,
+    val liveAimFloorPoint: Coordinate3D? = null,
+    val liveAimDistanceFromPhoneM: Float? = null,
+    val measurePointA: Coordinate3D? = null,
+    val measurePointB: Coordinate3D? = null,
+    val liveSpanABMeters: Float? = null,
+    val measuredWidthMeters: Float? = null,
+    val measuredLengthMeters: Float? = null,
+    val measureSourceLabel: String = "Optical Floor-Plane Trig"
 )
 
 /**
- * Camera-Assisted & ARCore Mapping Controller (Section 4.1).
+ * Camera-Assisted Tape Measure & ARCore Mapping Controller (Section 4.1).
  *
  * - Guards `ArCoreApk.checkAvailability()` so devices/emulators lacking Google Play
- *   Services for AR (`com.google.ar.core`) or Play Store (`com.android.vending`) never
- *   trigger `E/ARCore-InstallService: Play Store install service could not be bound.`
- * - When ARCore is installed and supported, activates Visual-Inertial pose tracking and
- *   automatically extracts wall segment candidates from detected `Plane.Type.VERTICAL`.
- * - When ARCore is unavailable, smoothly provides CameraX + IMU Step/Compass dead-reckoning
- *   plus manual meter-step nudges for automated corner-by-corner perimeter plotting.
+ *   Services for AR (`com.google.ar.core`) never trigger Play Store `ARCore-InstallService` errors.
+ * - Provides a genuine phone-only Camera Tape Measure:
+ *   - Uses ARCore 3D plane `hitTest` raycasting when ARCore is active.
+ *   - Uses CameraX + IMU RotationVector optical floor-plane trigonometry (`h / tan(tilt)`)
+ *     on all standard Android handsets without needing ARCore or physical tape measures.
+ * - Also supports AR vertical-plane auto-wall extraction & corner perimeter plotting.
  */
 class ArMappingController(private val context: Context) {
 
@@ -62,6 +74,8 @@ class ArMappingController(private val context: Context) {
     val state: StateFlow<ArMappingState> = _state.asStateFlow()
 
     private var arSession: Session? = null
+    private var viewportWidthPx: Int = 1080
+    private var viewportHeightPx: Int = 1920
     private val discoveredWallMap = LinkedHashMap<String, DiscoveredWallCandidate>()
 
     fun checkAvailability(): ArMappingState {
@@ -70,13 +84,14 @@ class ArMappingController(private val context: Context) {
 
         if (!arPkgInstalled) {
             val detail = if (!playStoreEnabled) {
-                "Google Play Services for AR & Play Store unavailable on this device. CameraX + IMU Step/Compass fallback ready."
+                "Google Play Services for AR unavailable on this device. Camera Optical Tape Measure + IMU fallback ready."
             } else {
-                "Google Play Services for AR not installed. CameraX + IMU Step/Compass fallback ready."
+                "Google Play Services for AR not installed. Camera Optical Tape Measure + IMU fallback ready."
             }
             val next = _state.value.copy(
                 arCoreAvailable = false,
-                poseSourceLabel = "IMU Step + Compass Fallback",
+                poseSourceLabel = "Camera Optical Measure + IMU",
+                measureSourceLabel = "Optical Floor-Plane Trig (h=%.2fm)".format(_state.value.cameraHoldHeightMeters),
                 arCoreStatusMessage = detail
             )
             _state.value = next
@@ -90,29 +105,30 @@ class ArMappingController(private val context: Context) {
                     _state.value.copy(
                         arCoreAvailable = true,
                         poseSourceLabel = "ARCore Visual-Inertial",
-                        arCoreStatusMessage = "ARCore ready (Visual-Inertial + Vertical Plane Wall Discovery)."
+                        measureSourceLabel = "ARCore 3D Plane Raycast",
+                        arCoreStatusMessage = "ARCore ready (3D HitTest Tape Measure + Vertical Plane Discovery)."
                     )
                 }
                 availability.isTransient -> {
                     _state.value.copy(
                         arCoreAvailable = false,
-                        poseSourceLabel = "IMU Step + Compass Fallback",
-                        arCoreStatusMessage = "ARCore check pending; CameraX + IMU fallback ready."
+                        poseSourceLabel = "Camera Optical Measure + IMU",
+                        arCoreStatusMessage = "ARCore check pending; Optical Tape Measure ready."
                     )
                 }
                 else -> {
                     _state.value.copy(
                         arCoreAvailable = false,
-                        poseSourceLabel = "IMU Step + Compass Fallback",
-                        arCoreStatusMessage = "ARCore status: $availability. Using CameraX + IMU Step/Compass fallback."
+                        poseSourceLabel = "Camera Optical Measure + IMU",
+                        arCoreStatusMessage = "ARCore status: $availability. Optical Tape Measure active."
                     )
                 }
             }
         }.getOrElse { err ->
             _state.value.copy(
                 arCoreAvailable = false,
-                poseSourceLabel = "IMU Step + Compass Fallback",
-                arCoreStatusMessage = "ARCore unavailable (${err.javaClass.simpleName}). CameraX + IMU fallback active."
+                poseSourceLabel = "Camera Optical Measure + IMU",
+                arCoreStatusMessage = "ARCore unavailable (${err.javaClass.simpleName}). Optical Tape Measure active."
             )
         }
         _state.value = result
@@ -137,14 +153,15 @@ class ArMappingController(private val context: Context) {
                 trackingActive = true,
                 depthApiSupported = depthSupported,
                 poseSourceLabel = "ARCore Visual-Inertial",
-                arCoreStatusMessage = "ARCore active (Depth=${if (depthSupported) "On" else "N/A"} | Scanning vertical walls)."
+                measureSourceLabel = "ARCore 3D Plane Raycast",
+                arCoreStatusMessage = "ARCore active (Depth=${if (depthSupported) "On" else "N/A"} | Aim crosshair at baseboard)."
             )
             true
         }.getOrElse { err ->
             _state.value = _state.value.copy(
                 trackingActive = false,
-                poseSourceLabel = "IMU Step + Compass Fallback",
-                arCoreStatusMessage = "ARCore session error (${err.localizedMessage}); using CameraX + IMU fallback."
+                poseSourceLabel = "Camera Optical Measure + IMU",
+                arCoreStatusMessage = "ARCore session error (${err.localizedMessage}); Optical Tape Measure active."
             )
             false
         }
@@ -154,11 +171,108 @@ class ArMappingController(private val context: Context) {
         if (_state.value.arCoreAvailable && arSession != null) return
         _state.value = _state.value.copy(
             trackingActive = true,
-            poseSourceLabel = "IMU Step + Compass Fallback",
+            poseSourceLabel = "Camera Optical Measure + IMU",
+            measureSourceLabel = "Optical Floor-Plane Trig (h=%.2fm)".format(_state.value.cameraHoldHeightMeters),
             currentPose = initialPose,
             currentHeadingDeg = headingDeg,
             estimatedDriftMeters = 0.25f,
-            arCoreStatusMessage = "CameraX + IMU Step/Compass active. Walk corner-to-corner or use step nudges, then tap Mark Corner."
+            arCoreStatusMessage = "Aim crosshair at wall-floor baseboard to measure distance without a tape measure."
+        )
+    }
+
+    fun updateViewportSize(widthPx: Int, heightPx: Int) {
+        if (widthPx > 0 && heightPx > 0) {
+            viewportWidthPx = widthPx
+            viewportHeightPx = heightPx
+        }
+    }
+
+    fun setCameraHoldHeight(heightMeters: Float) {
+        val clamped = heightMeters.coerceIn(0.4f, 2.4f)
+        _state.value = _state.value.copy(
+            cameraHoldHeightMeters = clamped,
+            measureSourceLabel = if (arSession != null) {
+                "ARCore 3D Plane Raycast"
+            } else {
+                "Optical Floor-Plane Trig (h=%.2fm)".format(clamped)
+            }
+        )
+    }
+
+    fun updateOpticalAim(telemetry: LiveSensorTelemetry) {
+        if (arSession != null) return
+        val dist = telemetry.opticalFloorDistanceM
+        val east = telemetry.opticalAimEastM
+        val north = telemetry.opticalAimNorthM
+        val aimPt = if (dist != null && east != null && north != null) {
+            // Map world East/North relative to user's standing spot into floor-plan 2D axes (X=East, Y=-North)
+            Coordinate3D(east, -north, 0f)
+        } else null
+        val spanAB = if (aimPt != null && _state.value.measurePointA != null && _state.value.measurePointB == null) {
+            _state.value.measurePointA!!.distance2D(aimPt)
+        } else if (_state.value.measurePointA != null && _state.value.measurePointB != null) {
+            _state.value.measurePointA!!.distance2D(_state.value.measurePointB!!)
+        } else null
+
+        _state.value = _state.value.copy(
+            currentHeadingDeg = telemetry.headingDeg,
+            cameraDownTiltDeg = telemetry.cameraDownTiltDeg,
+            liveAimFloorPoint = aimPt,
+            liveAimDistanceFromPhoneM = dist,
+            liveSpanABMeters = spanAB
+        )
+    }
+
+    fun pinMeasurePointA(): Boolean {
+        val aim = _state.value.liveAimFloorPoint ?: return false
+        _state.value = _state.value.copy(
+            measurePointA = aim,
+            measurePointB = null,
+            liveSpanABMeters = 0f
+        )
+        return true
+    }
+
+    fun pinMeasurePointB(assignToWidth: Boolean? = null): Float? {
+        val a = _state.value.measurePointA ?: return null
+        val b = _state.value.liveAimFloorPoint ?: return null
+        val dist = a.distance2D(b).coerceIn(0.2f, 50f)
+        val curW = _state.value.measuredWidthMeters
+        val curL = _state.value.measuredLengthMeters
+        val useWidth = assignToWidth ?: (curW == null)
+        _state.value = _state.value.copy(
+            measurePointB = b,
+            liveSpanABMeters = dist,
+            measuredWidthMeters = if (useWidth) dist else curW,
+            measuredLengthMeters = if (!useWidth) dist else curL
+        )
+        return dist
+    }
+
+    fun captureSpanFromFeet(assignToWidth: Boolean? = null): Float? {
+        val dist = _state.value.liveAimDistanceFromPhoneM?.coerceIn(0.2f, 40f) ?: return null
+        val curW = _state.value.measuredWidthMeters
+        val curL = _state.value.measuredLengthMeters
+        val useWidth = assignToWidth ?: (curW == null)
+        _state.value = _state.value.copy(
+            measuredWidthMeters = if (useWidth) dist else curW,
+            measuredLengthMeters = if (!useWidth) dist else curL
+        )
+        return dist
+    }
+
+    fun setMeasuredDimensions(widthMeters: Float?, lengthMeters: Float?) {
+        _state.value = _state.value.copy(
+            measuredWidthMeters = widthMeters?.coerceIn(0.5f, 50f),
+            measuredLengthMeters = lengthMeters?.coerceIn(0.5f, 50f)
+        )
+    }
+
+    fun clearMeasurePoints() {
+        _state.value = _state.value.copy(
+            measurePointA = null,
+            measurePointB = null,
+            liveSpanABMeters = null
         )
     }
 
@@ -169,7 +283,6 @@ class ArMappingController(private val context: Context) {
     }
 
     fun applyImuStep(dxMeters: Float, dyMeters: Float, headingDeg: Float) {
-        // Only integrate IMU steps directly when ARCore VIO is not driving currentPose
         if (arSession != null) return
         val prev = _state.value.currentPose
         val stepDist = hypot(dxMeters, dyMeters)
@@ -250,18 +363,35 @@ class ArMappingController(private val context: Context) {
                     }
                 }
 
+                // ARCore 3D HitTest at viewport center for exact tape measuring
+                val hits = frame.hitTest(viewportWidthPx * 0.5f, viewportHeightPx * 0.5f)
+                val planeHit = hits.firstOrNull { result ->
+                    val trackable = result.trackable
+                    trackable is Plane && trackable.isPoseInPolygon(result.hitPose)
+                }
+                val nextPose = Coordinate3D(pose.tx(), -pose.tz(), pose.ty())
+                val aimPt = planeHit?.hitPose?.let { hp ->
+                    Coordinate3D(hp.tx(), -hp.tz(), hp.ty())
+                }
+                val distFromPhone = aimPt?.distance2D(nextPose)
+                val spanAB = if (aimPt != null && _state.value.measurePointA != null && _state.value.measurePointB == null) {
+                    _state.value.measurePointA!!.distance2D(aimPt)
+                } else _state.value.liveSpanABMeters
+
                 val prev = _state.value.currentPose
-                val next = Coordinate3D(pose.tx(), -pose.tz(), pose.ty())
-                val step = hypot(next.x - prev.x, next.y - prev.y)
+                val step = hypot(nextPose.x - prev.x, nextPose.y - prev.y)
                 val drift = (_state.value.estimatedDriftMeters + step * 0.015f).coerceAtMost(2.5f)
                 _state.value = _state.value.copy(
                     trackingActive = true,
-                    currentPose = next,
+                    currentPose = nextPose,
                     detectedPlaneCount = planes.size,
                     horizontalPlaneCount = horiz,
                     verticalPlaneCount = verticalPlanes.size,
                     estimatedDriftMeters = drift,
-                    autoDiscoveredWalls = discoveredWallMap.values.toList()
+                    autoDiscoveredWalls = discoveredWallMap.values.toList(),
+                    liveAimFloorPoint = aimPt ?: _state.value.liveAimFloorPoint,
+                    liveAimDistanceFromPhoneM = distFromPhone ?: _state.value.liveAimDistanceFromPhoneM,
+                    liveSpanABMeters = spanAB
                 )
             }
         }
@@ -378,10 +508,6 @@ class ArMappingController(private val context: Context) {
         private const val ARCORE_PACKAGE = "com.google.ar.core"
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
 
-        /**
-         * Pure coordinate projection converting an ARCore vertical plane pose + horizontal extent
-         * into a 2D floor-plan wall segment candidate. Exposed for JVM unit testing.
-         */
         fun extractWallCandidateFromVerticalPlaneData(
             id: String,
             centerX: Float,
@@ -419,7 +545,6 @@ class ArMappingController(private val context: Context) {
                 }
                 return
             }
-            // Deduplicate nearly identical overlapping planes from multiple AR frames
             val midNewX = (candidate.start.x + candidate.end.x) / 2f
             val midNewY = (candidate.start.y + candidate.end.y) / 2f
             val duplicateKey = map.entries.firstOrNull { (_, w) ->

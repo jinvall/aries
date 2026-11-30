@@ -20,12 +20,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.SquareFoot
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.AlertDialog
@@ -102,6 +107,7 @@ fun FloorPlanWorkspaceScreen(
     phoneHeightMeters: Float,
     selectedCandidateIds: Set<Long>,
     selectedWallId: Long?,
+    selectedRoomId: Long?,
     canUndo: Boolean,
     canRedo: Boolean,
     scanState: ScanSessionState,
@@ -114,7 +120,11 @@ fun FloorPlanWorkspaceScreen(
     onSelectWall: (Long?) -> Unit,
     onUpdateWall: (WallEntity, WallEntity) -> Unit,
     onDeleteWall: (WallEntity) -> Unit,
-    onCreateQuickRoomBox: (String, Float, Float) -> Unit,
+    onSelectRoom: (Long?) -> Unit,
+    onUpdateRoomBounds: (RoomEntity, RoomEntity) -> Unit,
+    onRenameRoom: (RoomEntity, String) -> Unit,
+    onDeleteRoom: (RoomEntity) -> Unit,
+    onCreateQuickRoomBox: (roomName: String, widthM: Float, lengthM: Float, attachDirection: String?) -> Unit,
     onAddRoom: (String, Float, Float, Float, Float) -> Unit,
     onAddDoor: (Coordinate3D) -> Unit,
     onAddWindow: (Coordinate3D) -> Unit,
@@ -143,7 +153,10 @@ fun FloorPlanWorkspaceScreen(
     var floorMenuOpen by remember { mutableStateOf(false) }
     var materialMenuOpen by remember { mutableStateOf(false) }
     var editWallMaterialMenuOpen by remember { mutableStateOf(false) }
+    var moreToolsMenuOpen by remember { mutableStateOf(false) }
     var showQuickRoomDialog by remember { mutableStateOf(false) }
+    var pendingAttachDirection by remember { mutableStateOf<String?>(null) }
+    var roomToRename by remember { mutableStateOf<RoomEntity?>(null) }
 
     var pendingRoomRect by remember { mutableStateOf<Pair<Coordinate3D, Coordinate3D>?>(null) }
     var pendingAnnotationPoint by remember { mutableStateOf<Coordinate3D?>(null) }
@@ -152,6 +165,7 @@ fun FloorPlanWorkspaceScreen(
     var bgOpacity by remember(activeFloor.id) { mutableFloatStateOf(activeFloor.backgroundOpacity) }
 
     val selectedWall = remember(walls, selectedWallId) { walls.find { it.id == selectedWallId } }
+    val selectedRoom = remember(rooms, selectedRoomId) { rooms.find { it.id == selectedRoomId } }
 
     // Zero-permission Android Photo Picker for reference floor-plan image import
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -159,7 +173,7 @@ fun FloorPlanWorkspaceScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
-        // Top Spatial Control Strip
+        // Top Spatial Action Strip: Floor, 2D/3D, +Room Box, Cam Measure, Undo/Redo, Layers, Estimate Pos
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
@@ -190,8 +204,25 @@ fun FloorPlanWorkspaceScreen(
                     )
                 },
                 leadingIcon = { Icon(Icons.Default.ViewInAr, contentDescription = null) },
-                label = { Text(if (viewMode == SpatialViewMode.MODE_2_5D) "2.5D" else "2D") },
+                label = { Text(if (viewMode == SpatialViewMode.MODE_2_5D) "3D View" else "2D") },
                 modifier = Modifier.testTag("toggle_25d_button")
+            )
+
+            AssistChip(
+                onClick = {
+                    pendingAttachDirection = null
+                    showQuickRoomDialog = true
+                },
+                leadingIcon = { Icon(Icons.Default.CheckBoxOutlineBlank, contentDescription = null) },
+                label = { Text("+ Room Box") },
+                modifier = Modifier.testTag("quick_room_box_button")
+            )
+
+            AssistChip(
+                onClick = onOpenCameraMapping,
+                leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
+                label = { Text("Cam Measure") },
+                modifier = Modifier.testTag("camera_mapping_button")
             )
 
             IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.testTag("undo_button")) {
@@ -203,26 +234,7 @@ fun FloorPlanWorkspaceScreen(
             IconButton(onClick = { showLayersSheet = true }, modifier = Modifier.testTag("layers_button")) {
                 Icon(Icons.Default.Layers, contentDescription = "Map Layers")
             }
-            AssistChip(
-                onClick = onOpenCameraMapping,
-                leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
-                label = { Text("Auto-Plot") },
-                modifier = Modifier.testTag("camera_mapping_button")
-            )
-            AssistChip(
-                onClick = { showQuickRoomDialog = true },
-                leadingIcon = { Icon(Icons.Default.CheckBoxOutlineBlank, contentDescription = null) },
-                label = { Text("Room Box") },
-                modifier = Modifier.testTag("quick_room_box_button")
-            )
-            IconButton(
-                onClick = {
-                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
-                modifier = Modifier.testTag("import_blueprint_button")
-            ) {
-                Icon(Icons.Default.Image, contentDescription = "Import Background Plan")
-            }
+
             OutlinedButton(onClick = onRecomputeLocations, modifier = Modifier.testTag("solve_locations_button")) {
                 Icon(Icons.Default.Radar, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
@@ -230,23 +242,20 @@ fun FloorPlanWorkspaceScreen(
             }
         }
 
-        // Tool Strip
+        // Primary Tool Strip (clean, room-first + More overflow)
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             listOf(
-                FloorPlanTool.SELECT to "Select / Pan",
+                FloorPlanTool.EDIT_ROOM to "Rooms",
+                FloorPlanTool.SELECT to "Pan / 3D",
                 FloorPlanTool.DRAW_WALL to "Wall",
                 FloorPlanTool.EDIT_WALL to "Edit Wall",
-                FloorPlanTool.ADD_ROOM to "Room",
                 FloorPlanTool.ADD_DOOR to "Door",
                 FloorPlanTool.ADD_WINDOW to "Window",
-                FloorPlanTool.DRAG_MARKER to "Move Device",
-                FloorPlanTool.MARK_SURVEY_POINT to "Survey Pt",
-                FloorPlanTool.ADD_ANNOTATION to "Note",
-                FloorPlanTool.CALIBRATE_SCALE to "Scale"
+                FloorPlanTool.DRAG_MARKER to "Move Device"
             ).forEach { (tool, label) ->
                 FilterChip(
                     selected = activeTool == tool,
@@ -277,6 +286,72 @@ fun FloorPlanWorkspaceScreen(
                     }
                 }
             }
+
+            val isMoreToolActive = activeTool in listOf(
+                FloorPlanTool.CALIBRATE_SCALE,
+                FloorPlanTool.ADD_ROOM,
+                FloorPlanTool.MARK_SURVEY_POINT,
+                FloorPlanTool.ADD_ANNOTATION
+            )
+            Box {
+                FilterChip(
+                    selected = isMoreToolActive,
+                    onClick = { moreToolsMenuOpen = true },
+                    leadingIcon = { Icon(Icons.Default.MoreHoriz, contentDescription = "More tools") },
+                    label = { Text("More") },
+                    modifier = Modifier.testTag("more_tools_button")
+                )
+                DropdownMenu(
+                    expanded = moreToolsMenuOpen,
+                    onDismissRequest = { moreToolsMenuOpen = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Import Blueprint Image") },
+                        leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
+                        onClick = {
+                            moreToolsMenuOpen = false
+                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        modifier = Modifier.testTag("import_blueprint_button")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Calibrate Scale (2 pts)") },
+                        leadingIcon = { Icon(Icons.Default.Straighten, contentDescription = null) },
+                        onClick = {
+                            moreToolsMenuOpen = false
+                            onSetActiveTool(FloorPlanTool.CALIBRATE_SCALE)
+                        },
+                        modifier = Modifier.testTag("tool_calibrate_scale")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Draw Room Area Only") },
+                        leadingIcon = { Icon(Icons.Default.SquareFoot, contentDescription = null) },
+                        onClick = {
+                            moreToolsMenuOpen = false
+                            onSetActiveTool(FloorPlanTool.ADD_ROOM)
+                        },
+                        modifier = Modifier.testTag("tool_add_room")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Mark Survey Pt") },
+                        leadingIcon = { Icon(Icons.Default.AddLocationAlt, contentDescription = null) },
+                        onClick = {
+                            moreToolsMenuOpen = false
+                            onSetActiveTool(FloorPlanTool.MARK_SURVEY_POINT)
+                        },
+                        modifier = Modifier.testTag("tool_mark_survey_point")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Add Structural Note") },
+                        leadingIcon = { Icon(Icons.Default.NoteAdd, contentDescription = null) },
+                        onClick = {
+                            moreToolsMenuOpen = false
+                            onSetActiveTool(FloorPlanTool.ADD_ANNOTATION)
+                        },
+                        modifier = Modifier.testTag("tool_add_annotation")
+                    )
+                }
+            }
         }
 
         // Compact Telemetry Status Bar
@@ -285,9 +360,71 @@ fun FloorPlanWorkspaceScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             TelemetryPill("SCAN", scanState.label)
-            TelemetryPill("DEVICES", candidates.count { !it.markerRemovedFromPlot && !it.markerHidden }.toString())
+            TelemetryPill("ROOMS", rooms.size.toString())
             TelemetryPill("WALLS", walls.size.toString())
+            TelemetryPill("DEVICES", candidates.count { !it.markerRemovedFromPlot && !it.markerHidden }.toString())
             TelemetryPill("SURVEY PTS", surveyPositions.size.toString())
+        }
+
+        // Selected Room Contextual Inspector Bar (Drag, Snap-Attach, Quick Neighbor, Rename, Delete)
+        if (activeTool == FloorPlanTool.EDIT_ROOM) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+            ) {
+                if (selectedRoom == null) {
+                    Text(
+                        text = "Rooms mode: Tap any room to select it. Drag a room to move & snap-attach edges flush with neighbors, or drag corners to resize.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                } else {
+                    val rw = selectedRoom.maxX - selectedRoom.minX
+                    val rl = selectedRoom.maxY - selectedRoom.minY
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${selectedRoom.name} (%.1fm × %.1fm)".format(rw, rl),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        listOf("N" to "+ N", "E" to "+ E", "S" to "+ S", "W" to "+ W").forEach { (dir, btnLabel) ->
+                            AssistChip(
+                                onClick = {
+                                    pendingAttachDirection = dir
+                                    showQuickRoomDialog = true
+                                },
+                                label = { Text(btnLabel) },
+                                modifier = Modifier.testTag("attach_room_${dir.lowercase()}")
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { roomToRename = selectedRoom },
+                            modifier = Modifier.testTag("rename_selected_room_button")
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = "Rename Room")
+                            Spacer(Modifier.width(4.dp))
+                            Text("Rename")
+                        }
+                        OutlinedButton(
+                            onClick = { onDeleteRoom(selectedRoom) },
+                            modifier = Modifier.testTag("delete_selected_room_button")
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete Room")
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete")
+                        }
+                        TextButton(onClick = { onSelectRoom(null) }) {
+                            Text("Done")
+                        }
+                    }
+                }
+            }
         }
 
         // Selected Wall Fine-Tuning Inspector Bar
@@ -298,7 +435,7 @@ fun FloorPlanWorkspaceScreen(
             ) {
                 if (selectedWall == null) {
                     Text(
-                        text = "Edit Wall mode: Tap a wall to edit its material/delete it, or drag any corner handle (auto-snaps to corners).",
+                        text = "Edit Wall mode: Tap a wall to change material or delete it, or drag any corner handle (auto-snaps to corners).",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
@@ -351,7 +488,7 @@ fun FloorPlanWorkspaceScreen(
             }
         }
 
-        // Interactive 2D / 2.5D Canvas
+        // Interactive 2D / 2.5D-3D Canvas
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             FloorPlanCanvas(
                 floor = activeFloor,
@@ -372,6 +509,7 @@ fun FloorPlanWorkspaceScreen(
                 phoneHeightMeters = phoneHeightMeters,
                 selectedCandidateIds = selectedCandidateIds,
                 selectedWallId = selectedWallId,
+                selectedRoomId = selectedRoomId,
                 calibrationPoints = calPoints.toList(),
                 onTapWorld = { worldPt ->
                     when (activeTool) {
@@ -395,30 +533,50 @@ fun FloorPlanWorkspaceScreen(
                 onSelectCandidate = onSelectCandidate,
                 onDragCandidate = onDragCandidate,
                 onSelectWall = onSelectWall,
-                onCommitWallEdit = onUpdateWall
+                onCommitWallEdit = onUpdateWall,
+                onSelectRoom = onSelectRoom,
+                onCommitRoomBounds = onUpdateRoomBounds
             )
         }
     }
 
-    // Quick Room Box Generator Dialog
+    // Quick Room Box Generator / Directional Neighbor Attach Dialog
     if (showQuickRoomDialog) {
-        var roomName by remember { mutableStateOf("Room ${rooms.size + 1}") }
-        var widthStr by remember { mutableStateOf("5.0") }
-        var lengthStr by remember { mutableStateOf("4.0") }
+        var roomName by remember(rooms.size, pendingAttachDirection) {
+            mutableStateOf("Room ${rooms.size + 1}")
+        }
+        var widthStr by remember { mutableStateOf("4.5") }
+        var lengthStr by remember { mutableStateOf("3.5") }
         AlertDialog(
-            onDismissRequest = { showQuickRoomDialog = false },
-            title = { Text("Quick Room Perimeter") },
+            onDismissRequest = {
+                showQuickRoomDialog = false
+                pendingAttachDirection = null
+            },
+            title = {
+                Text(
+                    if (pendingAttachDirection != null && selectedRoom != null) {
+                        "Attach Room (${pendingAttachDirection} of ${selectedRoom.name})"
+                    } else {
+                        "New Room Box"
+                    }
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Creates 4 connected walls with corner handles ready to drag & fine-tune.",
+                        if (pendingAttachDirection != null) {
+                            "Snaps flush alongside the selected room. Drag any room or corner afterward to adjust."
+                        } else {
+                            "Creates a room area with 4 linked perimeter walls. Drag the room anywhere and snap edges to adjacent rooms."
+                        },
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = roomName,
                         onValueChange = { roomName = it },
                         label = { Text("Room Name") },
-                        singleLine = true
+                        singleLine = true,
+                        modifier = Modifier.testTag("quick_room_name_input")
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
@@ -426,14 +584,14 @@ fun FloorPlanWorkspaceScreen(
                             onValueChange = { widthStr = it },
                             label = { Text("Width (m)") },
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("quick_room_width_input")
                         )
                         OutlinedTextField(
                             value = lengthStr,
                             onValueChange = { lengthStr = it },
                             label = { Text("Length (m)") },
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("quick_room_length_input")
                         )
                     }
                 }
@@ -441,16 +599,50 @@ fun FloorPlanWorkspaceScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val w = widthStr.toFloatOrNull() ?: 5.0f
-                        val l = lengthStr.toFloatOrNull() ?: 4.0f
-                        onCreateQuickRoomBox(roomName, w, l)
+                        val w = widthStr.toFloatOrNull() ?: 4.5f
+                        val l = lengthStr.toFloatOrNull() ?: 3.5f
+                        onCreateQuickRoomBox(roomName, w, l, pendingAttachDirection)
                         showQuickRoomDialog = false
+                        pendingAttachDirection = null
                     },
                     modifier = Modifier.testTag("confirm_quick_room_button")
-                ) { Text("Create Room Box") }
+                ) { Text("Create Room") }
             },
             dismissButton = {
-                TextButton(onClick = { showQuickRoomDialog = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    showQuickRoomDialog = false
+                    pendingAttachDirection = null
+                }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Rename Room Dialog
+    roomToRename?.let { target ->
+        var editedName by remember(target.id) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { roomToRename = null },
+            title = { Text("Rename Room") },
+            text = {
+                OutlinedTextField(
+                    value = editedName,
+                    onValueChange = { editedName = it },
+                    label = { Text("Room Name") },
+                    singleLine = true,
+                    modifier = Modifier.testTag("rename_room_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (editedName.isNotBlank()) onRenameRoom(target, editedName.trim())
+                        roomToRename = null
+                    },
+                    modifier = Modifier.testTag("confirm_rename_room_button")
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { roomToRename = null }) { Text("Cancel") }
             }
         )
     }

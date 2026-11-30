@@ -76,39 +76,39 @@ val RF_ATLAS_TUTORIAL_STEPS = listOf(
         targetRoute = "projects"
     ),
     TutorialStep(
-        title = "2. Automated Corner & Wall Mapping",
-        subtitle = "Walk the perimeter with your phone instead of drawing from scratch.",
+        title = "2. Phone-Only Camera Tape Measure",
+        subtitle = "Measure real room dimensions with just your phone—no tape measure needed.",
         bullets = listOf(
-            "Open Floor Plan → Auto-Plot to launch Camera + Sensor Mapping.",
-            "Stand at Corner 1, tap Mark Corner, walk to Corner 2, and tap Mark Corner again.",
-            "On ARCore devices, vertical planes auto-suggest walls; on other handsets, IMU step detector + compass or the +1m Nudge Pad tracks movement automatically."
+            "Open Floor Plan → Cam Measure to launch the Camera Tape Measure.",
+            "Set your Hold Height (e.g., 1.35m), aim the crosshair at the floor baseboard, and tap 1. Pin Pt A → pan to the other corner → 2. Pt B → Width (or Length).",
+            "Or stand against one wall, aim at the opposite baseboard, and tap Feet → Width / Length, then Create Room Box."
         ),
-        proTip = "Toggle Close Loop ON so your final corner connects right back to Corner 1.",
+        proTip = "On ARCore devices, 3D plane raycasting is used automatically; standard handsets use optical floor-plane trigonometry.",
         icon = Icons.Default.CameraAlt,
-        actionLabel = "Launch Auto-Plot",
+        actionLabel = "Launch Cam Measure",
         targetRoute = "floor_plan",
         opensCameraMapping = true
     ),
     TutorialStep(
-        title = "3. Blueprint Overlay & Metric Scale",
-        subtitle = "Trace an existing image or calibrate to exact meters.",
+        title = "3. Drag, Resize & Snap-Attach Rooms",
+        subtitle = "Assemble whole spaces by snapping room boxes flush together.",
         bullets = listOf(
-            "Tap the Image icon in Floor Plan to import a PNG/JPEG blueprint via Android Photo Picker.",
-            "Select the Scale tool, tap two points of a known distance (e.g., a 5.0m hallway), and enter real-world meters.",
-            "Adjust reference opacity inside the Layers sheet while tracing walls."
+            "Tap + Room Box or switch to the Rooms tool to create and arrange rooms with 4 linked perimeter walls.",
+            "Drag inside any room to reposition it—cyan snap guides automatically align edges flush with adjacent rooms.",
+            "Drag any corner handle to resize a room, or tap + N / + E / + S / + W on a selected room to attach a neighbor in one tap."
         ),
-        proTip = "Alternatively, tap Room Box in Floor Plan to drop a starter rectangle in one tap.",
+        proTip = "More ▾ lets you import a PNG/JPEG blueprint and calibrate exact scale between any two points.",
         icon = Icons.Default.Image,
         actionLabel = "Open Floor Plan",
         targetRoute = "floor_plan"
     ),
     TutorialStep(
-        title = "4. Fine-Tuning Walls & Materials",
-        subtitle = "Refine every corner and model real RF wall attenuation.",
+        title = "4. Zoomable 3D View & Fine-Tuning",
+        subtitle = "Pinch-zoom anytime, orbit in 3D, and tune wall RF materials.",
         bullets = listOf(
-            "Switch to the Edit Wall tool on the Floor Plan toolbar.",
-            "Drag any glowing corner handle—vertices auto-snap cleanly to nearby wall corners or 0.25m grid steps.",
-            "Tap any wall segment to set its physical material (Drywall, Concrete, Brick, Glass, Metal) or delete it."
+            "Pinch with two fingers to zoom/pan on any tool, or tap the top-right + / - / Fit buttons.",
+            "Toggle 3D View (2.5D) to inspect vertical wall geometry and orbit/tilt with one finger or rotate buttons.",
+            "Use Edit Wall to drag individual wall endpoints or assign Drywall, Concrete, Brick, Glass, or Metal attenuation."
         ),
         proTip = "Wall materials directly adjust 2.4 GHz and 5/6 GHz attenuation in location estimates.",
         icon = Icons.Default.Edit,

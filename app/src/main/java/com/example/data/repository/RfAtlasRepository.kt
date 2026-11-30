@@ -141,6 +141,39 @@ class RfAtlasRepository(
         return id
     }
 
+    suspend fun createRoomWithWalls(room: RoomEntity, walls: List<WallEntity>): Long {
+        val roomId = envDao.insertRoom(room)
+        val savedRoom = room.copy(id = roomId)
+        val savedWalls = walls.map { w ->
+            val wid = envDao.insertWall(w)
+            w.copy(id = wid)
+        }
+        floorPlanEngine.recordAction(FloorPlanAction.AddRoomWithWalls(savedRoom, savedWalls))
+        return roomId
+    }
+
+    suspend fun updateRoomWithWalls(
+        oldRoom: RoomEntity,
+        newRoom: RoomEntity,
+        allFloorWalls: List<WallEntity>
+    ) {
+        envDao.updateRoom(newRoom)
+        val matchingWalls = floorPlanEngine.findRoomPerimeterWalls(oldRoom, allFloorWalls)
+        val updates = matchingWalls.map { w ->
+            val updated = floorPlanEngine.transformWallForRoomChange(w, oldRoom, newRoom)
+            envDao.updateWall(updated)
+            w to updated
+        }
+        floorPlanEngine.recordAction(FloorPlanAction.UpdateRoomAndWalls(oldRoom, newRoom, updates))
+    }
+
+    suspend fun deleteRoomWithWalls(room: RoomEntity, allFloorWalls: List<WallEntity>) {
+        val matchingWalls = floorPlanEngine.findRoomPerimeterWalls(room, allFloorWalls)
+        matchingWalls.forEach { envDao.deleteWall(it) }
+        envDao.deleteRoom(room)
+        floorPlanEngine.recordAction(FloorPlanAction.RemoveRoomWithWalls(room, matchingWalls))
+    }
+
     suspend fun addDoor(door: DoorEntity): Long {
         val id = envDao.insertDoor(door)
         floorPlanEngine.recordAction(FloorPlanAction.AddDoor(door.copy(id = id)))
@@ -170,6 +203,18 @@ class RfAtlasRepository(
             is FloorPlanAction.UpdateWall -> envDao.updateWall(action.oldWall)
             is FloorPlanAction.AddRoom -> envDao.deleteRoom(action.room)
             is FloorPlanAction.RemoveRoom -> envDao.insertRoom(action.room)
+            is FloorPlanAction.AddRoomWithWalls -> {
+                action.walls.forEach { envDao.deleteWall(it) }
+                envDao.deleteRoom(action.room)
+            }
+            is FloorPlanAction.RemoveRoomWithWalls -> {
+                envDao.insertRoom(action.room)
+                action.walls.forEach { envDao.insertWall(it) }
+            }
+            is FloorPlanAction.UpdateRoomAndWalls -> {
+                envDao.updateRoom(action.oldRoom)
+                action.wallUpdates.forEach { (oldW, _) -> envDao.updateWall(oldW) }
+            }
             is FloorPlanAction.AddDoor -> envDao.deleteDoor(action.door)
             is FloorPlanAction.RemoveDoor -> envDao.insertDoor(action.door)
             is FloorPlanAction.AddWindow -> envDao.deleteWindow(action.window)
@@ -195,6 +240,18 @@ class RfAtlasRepository(
             is FloorPlanAction.UpdateWall -> envDao.updateWall(action.newWall)
             is FloorPlanAction.AddRoom -> envDao.insertRoom(action.room)
             is FloorPlanAction.RemoveRoom -> envDao.deleteRoom(action.room)
+            is FloorPlanAction.AddRoomWithWalls -> {
+                envDao.insertRoom(action.room)
+                action.walls.forEach { envDao.insertWall(it) }
+            }
+            is FloorPlanAction.RemoveRoomWithWalls -> {
+                action.walls.forEach { envDao.deleteWall(it) }
+                envDao.deleteRoom(action.room)
+            }
+            is FloorPlanAction.UpdateRoomAndWalls -> {
+                envDao.updateRoom(action.newRoom)
+                action.wallUpdates.forEach { (_, newW) -> envDao.updateWall(newW) }
+            }
             is FloorPlanAction.AddDoor -> envDao.insertDoor(action.door)
             is FloorPlanAction.RemoveDoor -> envDao.deleteDoor(action.door)
             is FloorPlanAction.AddWindow -> envDao.insertWindow(action.window)

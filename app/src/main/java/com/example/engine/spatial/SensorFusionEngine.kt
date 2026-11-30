@@ -11,7 +11,6 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.os.Build
 import android.os.Bundle
 import androidx.core.content.ContextCompat
 import com.example.domain.model.LiveSensorTelemetry
@@ -22,15 +21,26 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.asin
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+data class OpticalFloorHit(
+    val downTiltDeg: Float,
+    val cameraHeadingDeg: Float,
+    val floorDistanceMeters: Float?,
+    val eastMeters: Float?,
+    val northMeters: Float?
+)
+
 /**
  * Hardware Sensor Integration & Dead-Reckoning Engine (Section 4.3).
  * Integrates Accelerometer, Gyroscope, Magnetometer, RotationVector, Barometer,
- * Step Detector, and optional GNSS while never assuming optional sensors exist.
+ * Step Detector, optional GNSS, and real back-camera optical floor-plane raycast trigonometry.
  */
 class SensorFusionEngine(private val context: Context) : SensorEventListener, LocationListener {
 
@@ -44,6 +54,7 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
     val stepDisplacementDelta: SharedFlow<Pair<Float, Float>> = _stepDisplacementDelta.asSharedFlow()
 
     private var compassCorrectionDeg: Float = 0f
+    private var opticalHoldHeightMeters: Float = 1.35f
     private var referencePressureHpa: Float? = null
     private var magneticBaselineUt: Float = 48.0f
     private val rotationMatrix = FloatArray(9)
@@ -77,6 +88,10 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
 
     fun setCompassCorrectionDeg(deg: Float) {
         compassCorrectionDeg = deg
+    }
+
+    fun setOpticalCameraHoldHeight(heightMeters: Float) {
+        opticalHoldHeightMeters = heightMeters.coerceIn(0.4f, 2.5f)
     }
 
     fun calibrateMagneticBaseline() {
@@ -134,11 +149,23 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
                 val heading = ((rawAzimuthDeg + compassCorrectionDeg) % 360f + 360f) % 360f
                 val pitch = Math.toDegrees(orientationAngles[1].toDouble()).toFloat()
                 val roll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
+                val hit = computeOpticalFloorRaycast(
+                    dirEast = -rotationMatrix[2],
+                    dirNorth = -rotationMatrix[5],
+                    dirUp = -rotationMatrix[8],
+                    holdHeightMeters = opticalHoldHeightMeters,
+                    compassCorrectionDeg = compassCorrectionDeg
+                )
                 _telemetry.value = _telemetry.value.copy(
                     headingDeg = heading,
                     pitchDeg = pitch,
                     rollDeg = roll,
-                    headingAccuracy = event.accuracy
+                    headingAccuracy = event.accuracy,
+                    cameraDownTiltDeg = hit.downTiltDeg,
+                    cameraHeadingDeg = hit.cameraHeadingDeg,
+                    opticalFloorDistanceM = hit.floorDistanceMeters,
+                    opticalAimEastM = hit.eastMeters,
+                    opticalAimNorthM = hit.northMeters
                 )
             }
             Sensor.TYPE_ACCELEROMETER -> {
@@ -187,10 +214,22 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
             SensorManager.getOrientation(rotationMatrix, orientationAngles)
             val rawAzimuthDeg = Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
             val heading = ((rawAzimuthDeg + compassCorrectionDeg) % 360f + 360f) % 360f
+            val hit = computeOpticalFloorRaycast(
+                dirEast = -rotationMatrix[2],
+                dirNorth = -rotationMatrix[5],
+                dirUp = -rotationMatrix[8],
+                holdHeightMeters = opticalHoldHeightMeters,
+                compassCorrectionDeg = compassCorrectionDeg
+            )
             _telemetry.value = _telemetry.value.copy(
                 headingDeg = heading,
                 pitchDeg = Math.toDegrees(orientationAngles[1].toDouble()).toFloat(),
-                rollDeg = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
+                rollDeg = Math.toDegrees(orientationAngles[2].toDouble()).toFloat(),
+                cameraDownTiltDeg = hit.downTiltDeg,
+                cameraHeadingDeg = hit.cameraHeadingDeg,
+                opticalFloorDistanceM = hit.floorDistanceMeters,
+                opticalAimEastM = hit.eastMeters,
+                opticalAimNorthM = hit.northMeters
             )
         }
     }
@@ -211,4 +250,45 @@ class SensorFusionEngine(private val context: Context) : SensorEventListener, Lo
 
     @Deprecated("Deprecated in Android API")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+    companion object {
+        /**
+         * Intersects the back-camera optical axis ray (dirEast, dirNorth, dirUp) originating at
+         * [holdHeightMeters] above the floor with the ground plane (z = 0).
+         * Returns null floor distance if camera points near or above the horizon (downTilt < 3°).
+         */
+        fun computeOpticalFloorRaycast(
+            dirEast: Float,
+            dirNorth: Float,
+            dirUp: Float,
+            holdHeightMeters: Float,
+            compassCorrectionDeg: Float = 0f
+        ): OpticalFloorHit {
+            val downTiltDeg = Math.toDegrees(asin((-dirUp).coerceIn(-1f, 1f).toDouble())).toFloat()
+            val rawAzimuth = Math.toDegrees(atan2(dirEast.toDouble(), dirNorth.toDouble())).toFloat()
+            val camHeading = ((rawAzimuth + compassCorrectionDeg) % 360f + 360f) % 360f
+            val horizNorm = hypot(dirEast, dirNorth)
+            return if (dirUp < -0.052f && horizNorm > 0.001f) {
+                val t = holdHeightMeters / (-dirUp)
+                val eastM = (t * dirEast).coerceIn(-25f, 25f)
+                val northM = (t * dirNorth).coerceIn(-25f, 25f)
+                val distM = hypot(eastM, northM).coerceAtMost(25f)
+                OpticalFloorHit(
+                    downTiltDeg = downTiltDeg,
+                    cameraHeadingDeg = camHeading,
+                    floorDistanceMeters = distM,
+                    eastMeters = eastM,
+                    northMeters = northM
+                )
+            } else {
+                OpticalFloorHit(
+                    downTiltDeg = downTiltDeg,
+                    cameraHeadingDeg = camHeading,
+                    floorDistanceMeters = null,
+                    eastMeters = null,
+                    northMeters = null
+                )
+            }
+        }
+    }
 }

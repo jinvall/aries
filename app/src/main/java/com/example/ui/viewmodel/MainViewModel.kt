@@ -216,6 +216,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedWallId = MutableStateFlow<Long?>(null)
     val selectedWallId: StateFlow<Long?> = _selectedWallId.asStateFlow()
 
+    private val _selectedRoomId = MutableStateFlow<Long?>(null)
+    val selectedRoomId: StateFlow<Long?> = _selectedRoomId.asStateFlow()
+
     private val _showTutorial = MutableStateFlow(false)
     val showTutorial: StateFlow<Boolean> = _showTutorial.asStateFlow()
     private var initialTutorialChecked = false
@@ -384,10 +387,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Keep AR/IMU mapping heading synchronized with live compass telemetry
+        // Keep AR/IMU mapping heading & optical tape-measure aim synchronized with live telemetry
         viewModelScope.launch {
             app.sensorEngine.telemetry.collect { tel ->
                 app.arController.updateHeading(tel.headingDeg)
+                app.arController.updateOpticalAim(tel)
             }
         }
 
@@ -496,9 +500,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (tool != FloorPlanTool.EDIT_WALL) {
             _selectedWallId.value = null
         }
+        if (tool != FloorPlanTool.EDIT_ROOM && tool != FloorPlanTool.SELECT) {
+            _selectedRoomId.value = null
+        }
     }
     fun setActiveWallMaterial(mat: WallMaterial) { _activeWallMaterial.value = mat }
     fun selectWall(wallId: Long?) { _selectedWallId.value = wallId }
+    fun selectRoom(roomId: Long?) { _selectedRoomId.value = roomId }
     fun updateLayers(transform: (FloorPlanLayerVisibility) -> FloorPlanLayerVisibility) {
         _layers.value = transform(_layers.value)
     }
@@ -548,27 +556,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createQuickRoomBox(roomName: String, widthMeters: Float, heightMeters: Float) {
+    fun createQuickRoomBox(
+        roomName: String,
+        widthMeters: Float,
+        heightMeters: Float,
+        attachDirection: String? = null,
+        origin: GeometryOrigin = GeometryOrigin.MANUAL_EDITOR
+    ) {
         val fid = _activeFloorId.value ?: return
         val floor = floors.value.find { it.id == fid }
-        val startX = 2.0f
-        val startY = 2.0f
-        val endX = (startX + widthMeters.coerceIn(1.5f, 40f))
-        val endY = (startY + heightMeters.coerceIn(1.5f, 40f))
+        val floorRooms = rooms.value
+        val anchor = floorRooms.find { it.id == _selectedRoomId.value }
+        val w = widthMeters.coerceIn(1.2f, 40f)
+        val h = heightMeters.coerceIn(1.2f, 40f)
+
+        val bounds = if (anchor != null && attachDirection != null) {
+            when (attachDirection) {
+                "E" -> com.example.engine.mapping.RoomSnapResult(anchor.maxX, anchor.minY, anchor.maxX + w, anchor.minY + h)
+                "W" -> com.example.engine.mapping.RoomSnapResult(anchor.minX - w, anchor.minY, anchor.minX, anchor.minY + h)
+                "N" -> com.example.engine.mapping.RoomSnapResult(anchor.minX, anchor.minY - h, anchor.minX + w, anchor.minY)
+                "S" -> com.example.engine.mapping.RoomSnapResult(anchor.minX, anchor.maxY, anchor.minX + w, anchor.maxY + h)
+                else -> app.floorPlanEngine.suggestNextRoomBounds(w, h, floorRooms, anchor)
+            }
+        } else {
+            app.floorPlanEngine.suggestNextRoomBounds(w, h, floorRooms, anchor)
+        }
+
         val ch = floor?.ceilingHeightMeters ?: 2.8f
         val mat = _activeWallMaterial.value
         viewModelScope.launch {
             val boxWalls = listOf(
-                WallEntity(floorId = fid, startX = startX, startY = startY, endX = endX, endY = startY, heightMeters = ch, material = mat),
-                WallEntity(floorId = fid, startX = endX, startY = startY, endX = endX, endY = endY, heightMeters = ch, material = mat),
-                WallEntity(floorId = fid, startX = endX, startY = endY, endX = startX, endY = endY, heightMeters = ch, material = mat),
-                WallEntity(floorId = fid, startX = startX, startY = endY, endX = startX, endY = startY, heightMeters = ch, material = mat)
+                WallEntity(floorId = fid, startX = bounds.minX, startY = bounds.minY, endX = bounds.maxX, endY = bounds.minY, heightMeters = ch, material = mat, origin = origin),
+                WallEntity(floorId = fid, startX = bounds.maxX, startY = bounds.minY, endX = bounds.maxX, endY = bounds.maxY, heightMeters = ch, material = mat, origin = origin),
+                WallEntity(floorId = fid, startX = bounds.maxX, startY = bounds.maxY, endX = bounds.minX, endY = bounds.maxY, heightMeters = ch, material = mat, origin = origin),
+                WallEntity(floorId = fid, startX = bounds.minX, startY = bounds.maxY, endX = bounds.minX, endY = bounds.minY, heightMeters = ch, material = mat, origin = origin)
             )
-            repo.addWallsBatch(boxWalls)
-            repo.addRoom(RoomEntity(floorId = fid, name = roomName.ifBlank { "Room" }, roomType = "Room", minX = startX, minY = startY, maxX = endX, maxY = endY))
+            val newRoomId = repo.createRoomWithWalls(
+                RoomEntity(
+                    floorId = fid,
+                    name = roomName.ifBlank { "Room ${floorRooms.size + 1}" },
+                    roomType = "Room",
+                    minX = bounds.minX,
+                    minY = bounds.minY,
+                    maxX = bounds.maxX,
+                    maxY = bounds.maxY,
+                    origin = origin
+                ),
+                boxWalls
+            )
+            _selectedRoomId.value = newRoomId
+            _activeTool.value = FloorPlanTool.EDIT_ROOM
             syncUndoRedoFlags()
-            _activeTool.value = FloorPlanTool.EDIT_WALL
-            _statusBanner.value = "Created %.1fm × %.1fm room perimeter. Drag corners to fine-tune.".format(widthMeters, heightMeters)
+            _statusBanner.value = "Added '${roomName.ifBlank { "Room" }}' (%.1fm × %.1fm). Drag room to snap-attach to neighbors.".format(w, h)
+        }
+    }
+
+    fun updateRoomBounds(oldRoom: RoomEntity, newRoom: RoomEntity) {
+        viewModelScope.launch {
+            repo.updateRoomWithWalls(oldRoom, newRoom, walls.value)
+            syncUndoRedoFlags()
+        }
+    }
+
+    fun renameRoom(room: RoomEntity, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            repo.updateRoomWithWalls(room, room.copy(name = newName.trim()), walls.value)
+            syncUndoRedoFlags()
+        }
+    }
+
+    fun deleteRoom(room: RoomEntity) {
+        viewModelScope.launch {
+            repo.deleteRoomWithWalls(room, walls.value)
+            if (_selectedRoomId.value == room.id) _selectedRoomId.value = null
+            syncUndoRedoFlags()
+            _statusBanner.value = "Removed '${room.name}' and its perimeter walls (Undo available)."
         }
     }
 
@@ -1138,6 +1201,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _statusBanner.value = "Added ${built.size} AR-discovered vertical wall(s) to floor plan."
             }
         }
+    }
+
+    // Camera Tape Measure controls
+    fun setCameraMeasureHeight(meters: Float) {
+        app.sensorEngine.setOpticalCameraHoldHeight(meters)
+        app.arController.setCameraHoldHeight(meters)
+    }
+
+    fun updateCameraViewport(w: Int, h: Int) = app.arController.updateViewportSize(w, h)
+    fun pinCameraMeasureA() { app.arController.pinMeasurePointA() }
+    fun pinCameraMeasureB(assignToWidth: Boolean? = null) { app.arController.pinMeasurePointB(assignToWidth) }
+    fun captureWallSpanFromFeet(assignToWidth: Boolean? = null) { app.arController.captureSpanFromFeet(assignToWidth) }
+    fun setManualMeasuredDimensions(w: Float?, l: Float?) = app.arController.setMeasuredDimensions(w, l)
+    fun clearCameraMeasure() = app.arController.clearMeasurePoints()
+
+    fun buildSingleWallFromCameraMeasure(lengthMeters: Float) {
+        val pos = _handsetPosition.value
+        val rad = Math.toRadians(sensorTelemetry.value.headingDeg.toDouble())
+        val endX = pos.x + (kotlin.math.sin(rad) * lengthMeters).toFloat()
+        val endY = pos.y - (kotlin.math.cos(rad) * lengthMeters).toFloat()
+        addWall(
+            start = pos,
+            end = Coordinate3D(endX, endY, pos.z),
+            origin = GeometryOrigin.ARCORE_ASSISTED
+        )
+        _activeTool.value = FloorPlanTool.EDIT_WALL
+        _statusBanner.value = "Added %.2fm camera-measured wall segment.".format(lengthMeters)
     }
 
     // Reporting & Backup

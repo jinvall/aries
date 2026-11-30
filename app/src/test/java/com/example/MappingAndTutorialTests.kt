@@ -181,12 +181,91 @@ class MappingAndTutorialTests {
         composeRule.onNodeWithText("1. Project & Multi-Floor Setup").assertIsDisplayed()
         composeRule.onNodeWithTag("tutorial_next_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("2. Automated Corner & Wall Mapping").assertIsDisplayed()
+        composeRule.onNodeWithText("2. Phone-Only Camera Tape Measure").assertIsDisplayed()
         composeRule.onNodeWithTag("tutorial_try_step_button").performScrollTo().performClick()
         composeRule.waitForIdle()
 
         assertEquals("floor_plan", navigatedRoute)
         assertTrue(openedCamera)
         assertEquals(false, completedFlag)
+    }
+
+    @Test
+    fun `camera tape measure calculates span between two aimed points and feet-to-wall distance`() {
+        val controller = ArMappingController(context)
+        controller.startFallbackSession(Coordinate3D(2f, 2f, 1.35f), headingDeg = 0f)
+
+        // Aim 3.0m East from phone at (2, 2) -> aim = (5, 2)
+        controller.updateOpticalAim(
+            com.example.domain.model.LiveSensorTelemetry(
+                headingDeg = 90f,
+                cameraDownTiltDeg = 24f,
+                opticalFloorDistanceM = 3.0f,
+                opticalAimEastM = 3.0f,
+                opticalAimNorthM = 0.0f
+            )
+        )
+        assertEquals(3.0f, controller.state.value.liveAimDistanceFromPhoneM ?: 0f, 0.01f)
+        assertTrue(controller.pinMeasurePointA())
+
+        // Pan 90 degrees to 4.0m South from phone at (2, 2) -> aim = (2, 6); chord span A->B = 5.0m
+        controller.updateOpticalAim(
+            com.example.domain.model.LiveSensorTelemetry(
+                headingDeg = 180f,
+                cameraDownTiltDeg = 19f,
+                opticalFloorDistanceM = 4.0f,
+                opticalAimEastM = 0.0f,
+                opticalAimNorthM = -4.0f
+            )
+        )
+        val spanW = controller.pinMeasurePointB(assignToWidth = true)
+        assertNotNull(spanW)
+        assertEquals(5.0f, spanW!!, 0.02f)
+        assertEquals(5.0f, controller.state.value.measuredWidthMeters ?: 0f, 0.02f)
+
+        val feetL = controller.captureSpanFromFeet(assignToWidth = false)
+        assertEquals(4.0f, feetL!!, 0.01f)
+        assertEquals(4.0f, controller.state.value.measuredLengthMeters ?: 0f, 0.01f)
+    }
+
+    @Test
+    fun `repository creates updates moves and undoes room with linked perimeter walls`() = runBlocking {
+        val (_, floorId) = repo.createEnvironment("Room Site", "", "")
+        val walls = listOf(
+            WallEntity(floorId = floorId, startX = 2f, startY = 2f, endX = 6f, endY = 2f, material = WallMaterial.DRYWALL),
+            WallEntity(floorId = floorId, startX = 6f, startY = 2f, endX = 6f, endY = 5f, material = WallMaterial.DRYWALL),
+            WallEntity(floorId = floorId, startX = 6f, startY = 5f, endX = 2f, endY = 5f, material = WallMaterial.DRYWALL),
+            WallEntity(floorId = floorId, startX = 2f, startY = 5f, endX = 2f, endY = 2f, material = WallMaterial.DRYWALL)
+        )
+        val roomId = repo.createRoomWithWalls(
+            com.example.data.db.entities.RoomEntity(
+                floorId = floorId,
+                name = "Office",
+                roomType = "Room",
+                minX = 2f,
+                minY = 2f,
+                maxX = 6f,
+                maxY = 5f
+            ),
+            walls
+        )
+        val savedRoom = db.environmentDao().getRoomsOnce(floorId).first { it.id == roomId }
+        val savedWalls = db.environmentDao().getWallsOnce(floorId)
+        assertEquals(4, savedWalls.size)
+
+        // Move room +3m East, +1m South and verify perimeter walls follow atomically
+        val movedRoom = savedRoom.copy(minX = 5f, minY = 3f, maxX = 9f, maxY = 6f)
+        repo.updateRoomWithWalls(savedRoom, movedRoom, savedWalls)
+        val afterMoveRoom = db.environmentDao().getRoomsOnce(floorId).first { it.id == roomId }
+        val afterMoveWalls = db.environmentDao().getWallsOnce(floorId)
+        assertEquals(5f, afterMoveRoom.minX, 0.01f)
+        assertTrue(afterMoveWalls.any { it.startX == 5f && it.startY == 3f && it.endX == 9f && it.endY == 3f })
+
+        // Undo reverts both room and all 4 walls
+        repo.undoLastFloorPlanAction()
+        val afterUndoRoom = db.environmentDao().getRoomsOnce(floorId).first { it.id == roomId }
+        val afterUndoWalls = db.environmentDao().getWallsOnce(floorId)
+        assertEquals(2f, afterUndoRoom.minX, 0.01f)
+        assertTrue(afterUndoWalls.any { it.startX == 2f && it.startY == 2f && it.endX == 6f && it.endY == 2f })
     }
 }

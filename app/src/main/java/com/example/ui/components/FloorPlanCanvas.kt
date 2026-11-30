@@ -4,14 +4,30 @@ import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,6 +48,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
@@ -69,17 +86,22 @@ import com.example.ui.theme.ProvenanceUserConfirmedColor
 import com.example.ui.theme.ProvenanceUserEnteredColor
 import com.example.ui.theme.SignalWeakCoral
 import com.example.ui.theme.UnknownTxColor
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 
 private enum class WallEndpointDrag { START, END }
+private enum class RoomCornerHandle { TOP_LEFT, TOP_RIGHT, BOTTOM_RIGHT, BOTTOM_LEFT }
 
 /**
- * Interactive 2D and 2.5D Spatial RF Canvas (Sections 5, 12, 15, 20).
- * Supports pan/zoom, background reference blueprint, wall/room/door/window rendering,
- * corner-snapped wall drawing, EDIT_WALL draggable corner handles, heatmap cells,
- * uncertainty regions, handset pose cursor, and non-destructive marker dragging.
+ * Interactive 2D and 2.5D/3D Zoomable Spatial RF Canvas (Sections 5, 12, 15, 20).
+ *
+ * - Always supports 2-finger pinch-zoom & pan on every tool in both 2D and 2.5D/3D.
+ * - Supports 1-finger 3D orbit & tilt in 2.5D mode plus quick +/-/Fit/Rotate HUD buttons.
+ * - Supports dragging rooms and resizing room corners with magnetic neighbor edge-snapping
+ *   and live snap guide lines (`EDIT_ROOM`).
+ * - Supports endpoint dragging with corner snapping (`EDIT_WALL`), wall drawing, and device placement.
  */
 @Composable
 fun FloorPlanCanvas(
@@ -109,7 +131,10 @@ fun FloorPlanCanvas(
     modifier: Modifier = Modifier,
     selectedWallId: Long? = null,
     onSelectWall: (Long?) -> Unit = {},
-    onCommitWallEdit: (oldWall: WallEntity, newWall: WallEntity) -> Unit = { _, _ -> }
+    onCommitWallEdit: (oldWall: WallEntity, newWall: WallEntity) -> Unit = { _, _ -> },
+    selectedRoomId: Long? = null,
+    onSelectRoom: (Long?) -> Unit = {},
+    onCommitRoomBounds: (oldRoom: RoomEntity, newRoom: RoomEntity) -> Unit = { _, _ -> }
 ) {
     val engine = remember { FloorPlanEngine() }
     val textMeasurer = rememberTextMeasurer()
@@ -117,6 +142,9 @@ fun FloorPlanCanvas(
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var scalePxPerMeter by remember { mutableFloatStateOf(28f) }
     var panOffset by remember { mutableStateOf(Offset(48f, 48f)) }
+    var isoAzimuthDeg by remember { mutableFloatStateOf(32f) }
+    var isoElevationTilt by remember { mutableFloatStateOf(0.55f) }
+
     var draftStartWorld by remember { mutableStateOf<Coordinate3D?>(null) }
     var draftEndWorld by remember { mutableStateOf<Coordinate3D?>(null) }
     var draftSnappedVertex by remember { mutableStateOf<Coordinate3D?>(null) }
@@ -127,9 +155,15 @@ fun FloorPlanCanvas(
     var editingEndpoint by remember { mutableStateOf<WallEndpointDrag?>(null) }
     var editingPreviewWall by remember { mutableStateOf<WallEntity?>(null) }
 
+    // Interactive room drag / resize / snap-attach preview state
+    var editingOriginalRoom by remember { mutableStateOf<RoomEntity?>(null) }
+    var editingPreviewRoom by remember { mutableStateOf<RoomEntity?>(null) }
+    var roomSnapGuideX by remember { mutableStateOf<Float?>(null) }
+    var roomSnapGuideY by remember { mutableStateOf<Float?>(null) }
+
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
     val wallColor = MaterialTheme.colorScheme.onSurface
-    val roomFill = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+    val roomFill = MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val bgColor = MaterialTheme.colorScheme.background
 
@@ -137,8 +171,40 @@ fun FloorPlanCanvas(
         return if (viewMode == SpatialViewMode.MODE_2D) {
             engine.worldToScreen(x, y, scalePxPerMeter, panOffset)
         } else {
-            engine.world3DToIso25D(Coordinate3D(x, y, z), scalePxPerMeter, panOffset)
+            engine.world3DToIso25D(
+                point = Coordinate3D(x, y, z),
+                scalePxPerMeter = scalePxPerMeter,
+                panOffsetPx = panOffset,
+                azimuthDeg = isoAzimuthDeg,
+                elevationTilt = isoElevationTilt
+            )
         }
+    }
+
+    fun fitToFloor(size: IntSize) {
+        if (size.width <= 0 || size.height <= 0) return
+        val wM = (floor?.widthMeters ?: 18f).coerceAtLeast(4f)
+        val hM = (floor?.heightMeters ?: 14f).coerceAtLeast(4f)
+        val fit = minOf((size.width * 0.82f) / wM, (size.height * 0.82f) / hM).coerceIn(12f, 75f)
+        scalePxPerMeter = fit
+        panOffset = if (viewMode == SpatialViewMode.MODE_2_5D) {
+            Offset(size.width * 0.45f, size.height * 0.24f)
+        } else {
+            Offset((size.width - wM * fit) / 2f, (size.height - hM * fit) / 2f)
+        }
+    }
+
+    fun zoomAtCenter(factor: Float) {
+        val oldScale = scalePxPerMeter
+        val newScale = (oldScale * factor).coerceIn(8f, 150f)
+        val cx = canvasSize.width * 0.5f
+        val cy = canvasSize.height * 0.5f
+        val ratio = newScale / oldScale
+        panOffset = Offset(
+            x = cx - (cx - panOffset.x) * ratio,
+            y = cy - (cy - panOffset.y) * ratio
+        )
+        scalePxPerMeter = newScale
     }
 
     val visibleCandidates = remember(candidates, floor, layers) {
@@ -154,6 +220,24 @@ fun FloorPlanCanvas(
         }
     }
 
+    // Build preview wall list when dragging/resizing a room so walls move smoothly with the room
+    val renderedWalls = remember(walls, editingOriginalRoom, editingPreviewRoom, editingPreviewWall) {
+        val origR = editingOriginalRoom
+        val prevR = editingPreviewRoom
+        val wallIdsToTransform = if (origR != null && prevR != null) {
+            engine.findRoomPerimeterWalls(origR, walls).map { it.id }.toSet()
+        } else emptySet()
+
+        walls.map { raw ->
+            when {
+                editingPreviewWall?.id == raw.id -> editingPreviewWall!!
+                origR != null && prevR != null && raw.id in wallIdsToTransform ->
+                    engine.transformWallForRoomChange(raw, origR, prevR)
+                else -> raw
+            }
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -161,21 +245,12 @@ fun FloorPlanCanvas(
             .clip(RoundedCornerShape(12.dp))
             .onSizeChanged { size ->
                 if (canvasSize == IntSize.Zero && size.width > 0 && floor != null) {
-                    val fit = minOf(
-                        (size.width * 0.85f) / floor.widthMeters.coerceAtLeast(1f),
-                        (size.height * 0.85f) / floor.heightMeters.coerceAtLeast(1f)
-                    ).coerceIn(14f, 65f)
-                    scalePxPerMeter = fit
-                    panOffset = Offset(
-                        x = if (viewMode == SpatialViewMode.MODE_2_5D) size.width * 0.45f else 36f,
-                        y = if (viewMode == SpatialViewMode.MODE_2_5D) size.height * 0.22f else 36f
-                    )
+                    fitToFloor(size)
                 }
                 canvasSize = size
             }
             .testTag("floor_plan_canvas")
     ) {
-        // Optional user-imported floor-plan reference background (2D mode)
         if (viewMode == SpatialViewMode.MODE_2D && floor?.backgroundImageUri != null) {
             Image(
                 painter = rememberAsyncImagePainter(Uri.parse(floor.backgroundImageUri)),
@@ -190,65 +265,87 @@ fun FloorPlanCanvas(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(activeTool, viewMode, scalePxPerMeter, panOffset, visibleCandidates) {
-                    if (activeTool == FloorPlanTool.SELECT) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scalePxPerMeter = (scalePxPerMeter * zoom).coerceIn(10f, 120f)
-                            panOffset += pan
-                        }
-                    }
-                }
-                .pointerInput(activeTool, viewMode, scalePxPerMeter, panOffset, visibleCandidates, walls) {
-                    detectTapGestures { tapOffset ->
-                        if (activeTool == FloorPlanTool.EDIT_WALL && viewMode == SpatialViewMode.MODE_2D) {
-                            val world = engine.screenToWorld(tapOffset, scalePxPerMeter, panOffset)
-                            val hitWall = engine.nearestWallHit(world, walls, maxDistanceMeters = 0.65f)
-                            onSelectWall(hitWall?.id)
-                            return@detectTapGestures
-                        }
+                .pointerInput(
+                    activeTool, viewMode, scalePxPerMeter, panOffset,
+                    visibleCandidates, walls, rooms, selectedWallId, selectedRoomId
+                ) {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val startOffset = firstDown.position
+                        var wasMultiTouch = false
+                        var dragStarted = false
 
-                        // Hit-test plotted device markers first
-                        val hitCandidate = visibleCandidates.firstOrNull { c ->
-                            val mx = c.userConfirmedX ?: c.userAdjustedX ?: c.estimatedX
-                            val my = c.userConfirmedY ?: c.userAdjustedY ?: c.estimatedY
-                            val mz = c.userConfirmedZ ?: c.userAdjustedZ ?: c.estimatedZ ?: (floor?.elevationMeters ?: 0f)
-                            if (mx != null && my != null) {
-                                val pt = toScreen(mx, my, mz)
-                                hypot(pt.x - tapOffset.x, pt.y - tapOffset.y) <= 28f
-                            } else false
-                        }
-                        if (hitCandidate != null && (activeTool == FloorPlanTool.SELECT || activeTool == FloorPlanTool.DRAG_MARKER)) {
-                            onSelectCandidate(hitCandidate.id)
-                            return@detectTapGestures
-                        }
+                        // Determine single-finger drag mode lazily once touchSlop is crossed
+                        var activeDragKind: String? = null // "PAN", "ORBIT_3D", "ROOM_MOVE", "ROOM_RESIZE", "WALL_EDIT", "DRAW_WALL", "ADD_ROOM", "DRAG_MARKER"
+                        var roomDragStartWorld: Coordinate3D? = null
+                        var roomOriginalAtStart: RoomEntity? = null
+                        var roomResizeHandle: RoomCornerHandle? = null
 
-                        if (viewMode == SpatialViewMode.MODE_2D) {
-                            val world = engine.screenToWorld(tapOffset, scalePxPerMeter, panOffset)
-                            onTapWorld(world)
-                        }
-                    }
-                }
-                .pointerInput(activeTool, viewMode, scalePxPerMeter, panOffset, visibleCandidates, walls, selectedWallId) {
-                    if (activeTool == FloorPlanTool.DRAW_WALL ||
-                        activeTool == FloorPlanTool.ADD_ROOM ||
-                        activeTool == FloorPlanTool.DRAG_MARKER ||
-                        activeTool == FloorPlanTool.EDIT_WALL
-                    ) {
-                        detectDragGestures(
-                            onDragStart = { startOffset ->
-                                if (viewMode != SpatialViewMode.MODE_2D) return@detectDragGestures
-                                if (activeTool == FloorPlanTool.DRAG_MARKER) {
+                        fun prepareSingleFingerDrag() {
+                            if (viewMode == SpatialViewMode.MODE_2_5D) {
+                                activeDragKind = "ORBIT_3D"
+                                return
+                            }
+                            when (activeTool) {
+                                FloorPlanTool.SELECT -> {
+                                    activeDragKind = "PAN"
+                                }
+                                FloorPlanTool.DRAG_MARKER -> {
                                     val hit = visibleCandidates.firstOrNull { c ->
                                         val mx = c.userConfirmedX ?: c.userAdjustedX ?: c.estimatedX
                                         val my = c.userConfirmedY ?: c.userAdjustedY ?: c.estimatedY
                                         if (mx != null && my != null) {
                                             val pt = toScreen(mx, my)
-                                            hypot(pt.x - startOffset.x, pt.y - startOffset.y) <= 34f
+                                            hypot(pt.x - startOffset.x, pt.y - startOffset.y) <= 36f
                                         } else false
                                     }
-                                    draggingCandidateId = hit?.id
-                                } else if (activeTool == FloorPlanTool.EDIT_WALL) {
-                                    // Prefer selected wall handles first, then any wall endpoint within handle radius
+                                    if (hit != null) {
+                                        draggingCandidateId = hit.id
+                                        activeDragKind = "DRAG_MARKER"
+                                    } else {
+                                        activeDragKind = "PAN"
+                                    }
+                                }
+                                FloorPlanTool.EDIT_ROOM -> {
+                                    // 1. Check 4 corner resize handles of selected room first
+                                    val selRoom = rooms.find { it.id == selectedRoomId }
+                                    var matchedHandle: RoomCornerHandle? = null
+                                    if (selRoom != null) {
+                                        val corners = listOf(
+                                            RoomCornerHandle.TOP_LEFT to toScreen(selRoom.minX, selRoom.minY),
+                                            RoomCornerHandle.TOP_RIGHT to toScreen(selRoom.maxX, selRoom.minY),
+                                            RoomCornerHandle.BOTTOM_RIGHT to toScreen(selRoom.maxX, selRoom.maxY),
+                                            RoomCornerHandle.BOTTOM_LEFT to toScreen(selRoom.minX, selRoom.maxY)
+                                        )
+                                        for ((handle, pt) in corners) {
+                                            if (hypot(pt.x - startOffset.x, pt.y - startOffset.y) <= 38f) {
+                                                matchedHandle = handle
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if (selRoom != null && matchedHandle != null) {
+                                        editingOriginalRoom = selRoom
+                                        editingPreviewRoom = selRoom
+                                        roomOriginalAtStart = selRoom
+                                        roomResizeHandle = matchedHandle
+                                        activeDragKind = "ROOM_RESIZE"
+                                    } else {
+                                        val startWorld = engine.screenToWorld(startOffset, scalePxPerMeter, panOffset)
+                                        val hitRoom = engine.findContainingRoom(startWorld, rooms)
+                                        if (hitRoom != null) {
+                                            onSelectRoom(hitRoom.id)
+                                            editingOriginalRoom = hitRoom
+                                            editingPreviewRoom = hitRoom
+                                            roomOriginalAtStart = hitRoom
+                                            roomDragStartWorld = startWorld
+                                            activeDragKind = "ROOM_MOVE"
+                                        } else {
+                                            activeDragKind = "PAN"
+                                        }
+                                    }
+                                }
+                                FloorPlanTool.EDIT_WALL -> {
                                     val orderedWalls = walls.sortedByDescending { it.id == selectedWallId }
                                     var matchedWall: WallEntity? = null
                                     var matchedEnd: WallEndpointDrag? = null
@@ -272,82 +369,261 @@ fun FloorPlanCanvas(
                                         editingOriginalWall = matchedWall
                                         editingEndpoint = matchedEnd
                                         editingPreviewWall = matchedWall
-                                    }
-                                } else {
-                                    val w = engine.screenToWorld(startOffset, scalePxPerMeter, panOffset)
-                                    val (snapped, didSnap) = if (activeTool == FloorPlanTool.DRAW_WALL) {
-                                        engine.snapToNearbyVertexOrGrid(w, walls)
+                                        activeDragKind = "WALL_EDIT"
                                     } else {
-                                        snapHalfMeter(w) to false
+                                        activeDragKind = "PAN"
                                     }
+                                }
+                                FloorPlanTool.DRAW_WALL -> {
+                                    val w = engine.screenToWorld(startOffset, scalePxPerMeter, panOffset)
+                                    val (snapped, didSnap) = engine.snapToNearbyVertexOrGrid(w, walls)
                                     draftStartWorld = snapped
                                     draftEndWorld = snapped
                                     draftSnappedVertex = if (didSnap) snapped else null
+                                    activeDragKind = "DRAW_WALL"
                                 }
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                if (viewMode != SpatialViewMode.MODE_2D) return@detectDragGestures
-                                val w = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
-                                val dragId = draggingCandidateId
-                                val origWall = editingOriginalWall
-                                val ep = editingEndpoint
-                                if (dragId != null && activeTool == FloorPlanTool.DRAG_MARKER) {
-                                    onDragCandidate(dragId, w)
-                                } else if (origWall != null && ep != null && activeTool == FloorPlanTool.EDIT_WALL) {
-                                    val (snapped, didSnap) = engine.snapToNearbyVertexOrGrid(w, walls, excludeWallId = origWall.id)
-                                    draftSnappedVertex = if (didSnap) snapped else null
-                                    editingPreviewWall = if (ep == WallEndpointDrag.START) {
-                                        origWall.copy(startX = snapped.x, startY = snapped.y)
-                                    } else {
-                                        origWall.copy(endX = snapped.x, endY = snapped.y)
-                                    }
-                                } else if (draftStartWorld != null) {
-                                    val (snapped, didSnap) = if (activeTool == FloorPlanTool.DRAW_WALL) {
-                                        engine.snapToNearbyVertexOrGrid(w, walls)
-                                    } else {
-                                        snapHalfMeter(w) to false
-                                    }
-                                    draftEndWorld = snapped
-                                    draftSnappedVertex = if (didSnap) snapped else null
+                                FloorPlanTool.ADD_ROOM -> {
+                                    val w = engine.screenToWorld(startOffset, scalePxPerMeter, panOffset)
+                                    draftStartWorld = snapHalfMeter(w)
+                                    draftEndWorld = draftStartWorld
+                                    activeDragKind = "ADD_ROOM"
                                 }
-                            },
-                            onDragEnd = {
-                                val origWall = editingOriginalWall
-                                val previewWall = editingPreviewWall
-                                if (origWall != null && previewWall != null && activeTool == FloorPlanTool.EDIT_WALL) {
-                                    if (engine.wallLengthMeters(previewWall) >= 0.25f && previewWall != origWall) {
-                                        onCommitWallEdit(origWall, previewWall)
-                                    }
+                                else -> {
+                                    activeDragKind = "PAN"
+                                }
+                            }
+                        }
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+
+                            if (pressed.size >= 2) {
+                                // Multi-touch: always pinch-zoom, pan, and (in 2.5D) twist-rotate!
+                                if (!wasMultiTouch) {
+                                    wasMultiTouch = true
+                                    // Cancel any in-progress single-finger draft
+                                    draftStartWorld = null
+                                    draftEndWorld = null
+                                    draftSnappedVertex = null
+                                    draggingCandidateId = null
+                                    editingOriginalWall = null
+                                    editingPreviewWall = null
+                                    editingOriginalRoom = null
+                                    editingPreviewRoom = null
+                                    roomSnapGuideX = null
+                                    roomSnapGuideY = null
+                                }
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                if (zoomChange != 1f && centroid != Offset.Unspecified) {
+                                    val oldScale = scalePxPerMeter
+                                    val newScale = (oldScale * zoomChange).coerceIn(8f, 150f)
+                                    val ratio = newScale / oldScale
+                                    panOffset = Offset(
+                                        x = centroid.x - (centroid.x - panOffset.x) * ratio + panChange.x,
+                                        y = centroid.y - (centroid.y - panOffset.y) * ratio + panChange.y
+                                    )
+                                    scalePxPerMeter = newScale
                                 } else {
-                                    val s = draftStartWorld
-                                    val e = draftEndWorld
-                                    if (s != null && e != null && s.distance2D(e) >= 0.25f) {
-                                        if (activeTool == FloorPlanTool.DRAW_WALL) {
+                                    panOffset += panChange
+                                }
+                                if (viewMode == SpatialViewMode.MODE_2_5D) {
+                                    val rot = event.calculateRotation()
+                                    if (abs(rot) > 0.05f) {
+                                        isoAzimuthDeg = (isoAzimuthDeg + rot) % 360f
+                                    }
+                                }
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (!wasMultiTouch) {
+                                val change = pressed.first()
+                                val distFromStart = hypot(
+                                    change.position.x - startOffset.x,
+                                    change.position.y - startOffset.y
+                                )
+                                if (!dragStarted && distFromStart > viewConfiguration.touchSlop) {
+                                    dragStarted = true
+                                    prepareSingleFingerDrag()
+                                }
+                                if (dragStarted) {
+                                    val deltaPx = change.position - change.previousPosition
+                                    when (activeDragKind) {
+                                        "PAN" -> {
+                                            panOffset += deltaPx
+                                        }
+                                        "ORBIT_3D" -> {
+                                            isoAzimuthDeg = (isoAzimuthDeg + deltaPx.x * 0.35f) % 360f
+                                            isoElevationTilt = (isoElevationTilt + deltaPx.y * 0.0025f).coerceIn(0.25f, 0.95f)
+                                        }
+                                        "DRAG_MARKER" -> {
+                                            val w = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                            draggingCandidateId?.let { onDragCandidate(it, w) }
+                                        }
+                                        "ROOM_MOVE" -> {
+                                            val orig = roomOriginalAtStart
+                                            val startW = roomDragStartWorld
+                                            if (orig != null && startW != null) {
+                                                val curW = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                                val dx = curW.x - startW.x
+                                                val dy = curW.y - startW.y
+                                                val rw = maxOf(orig.minX, orig.maxX) - minOf(orig.minX, orig.maxX)
+                                                val rh = maxOf(orig.minY, orig.maxY) - minOf(orig.minY, orig.maxY)
+                                                val snap = engine.snapRoomDragToNeighbors(
+                                                    desiredMinX = minOf(orig.minX, orig.maxX) + dx,
+                                                    desiredMinY = minOf(orig.minY, orig.maxY) + dy,
+                                                    width = rw,
+                                                    height = rh,
+                                                    otherRooms = rooms.filter { it.id != orig.id }
+                                                )
+                                                editingPreviewRoom = orig.copy(
+                                                    minX = snap.minX,
+                                                    minY = snap.minY,
+                                                    maxX = snap.maxX,
+                                                    maxY = snap.maxY
+                                                )
+                                                roomSnapGuideX = snap.snapGuideX
+                                                roomSnapGuideY = snap.snapGuideY
+                                            }
+                                        }
+                                        "ROOM_RESIZE" -> {
+                                            val orig = roomOriginalAtStart
+                                            val handle = roomResizeHandle
+                                            if (orig != null && handle != null) {
+                                                val curW = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                                val others = rooms.filter { it.id != orig.id }
+                                                val (snapX, guideX) = engine.snapScalarEdgeToNeighbors(curW.x, isXAxis = true, otherRooms = others)
+                                                val (snapY, guideY) = engine.snapScalarEdgeToNeighbors(curW.y, isXAxis = false, otherRooms = others)
+                                                val minSize = 1.2f
+                                                val newRoom = when (handle) {
+                                                    RoomCornerHandle.TOP_LEFT -> orig.copy(
+                                                        minX = snapX.coerceAtMost(orig.maxX - minSize),
+                                                        minY = snapY.coerceAtMost(orig.maxY - minSize)
+                                                    )
+                                                    RoomCornerHandle.TOP_RIGHT -> orig.copy(
+                                                        maxX = snapX.coerceAtLeast(orig.minX + minSize),
+                                                        minY = snapY.coerceAtMost(orig.maxY - minSize)
+                                                    )
+                                                    RoomCornerHandle.BOTTOM_RIGHT -> orig.copy(
+                                                        maxX = snapX.coerceAtLeast(orig.minX + minSize),
+                                                        maxY = snapY.coerceAtLeast(orig.minY + minSize)
+                                                    )
+                                                    RoomCornerHandle.BOTTOM_LEFT -> orig.copy(
+                                                        minX = snapX.coerceAtMost(orig.maxX - minSize),
+                                                        maxY = snapY.coerceAtLeast(orig.minY + minSize)
+                                                    )
+                                                }
+                                                editingPreviewRoom = newRoom
+                                                roomSnapGuideX = guideX
+                                                roomSnapGuideY = guideY
+                                            }
+                                        }
+                                        "WALL_EDIT" -> {
+                                            val origW = editingOriginalWall
+                                            val ep = editingEndpoint
+                                            if (origW != null && ep != null) {
+                                                val curW = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                                val (snapped, didSnap) = engine.snapToNearbyVertexOrGrid(curW, walls, excludeWallId = origW.id)
+                                                draftSnappedVertex = if (didSnap) snapped else null
+                                                editingPreviewWall = if (ep == WallEndpointDrag.START) {
+                                                    origW.copy(startX = snapped.x, startY = snapped.y)
+                                                } else {
+                                                    origW.copy(endX = snapped.x, endY = snapped.y)
+                                                }
+                                            }
+                                        }
+                                        "DRAW_WALL" -> {
+                                            val curW = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                            val (snapped, didSnap) = engine.snapToNearbyVertexOrGrid(curW, walls)
+                                            draftEndWorld = snapped
+                                            draftSnappedVertex = if (didSnap) snapped else null
+                                        }
+                                        "ADD_ROOM" -> {
+                                            val curW = engine.screenToWorld(change.position, scalePxPerMeter, panOffset)
+                                            draftEndWorld = snapHalfMeter(curW)
+                                        }
+                                    }
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+
+                        // Gesture ended: commit drag or handle tap
+                        if (!wasMultiTouch) {
+                            if (dragStarted) {
+                                when (activeDragKind) {
+                                    "ROOM_MOVE", "ROOM_RESIZE" -> {
+                                        val orig = editingOriginalRoom
+                                        val prev = editingPreviewRoom
+                                        if (orig != null && prev != null && prev != orig) {
+                                            onCommitRoomBounds(orig, prev)
+                                        }
+                                    }
+                                    "WALL_EDIT" -> {
+                                        val origW = editingOriginalWall
+                                        val prevW = editingPreviewWall
+                                        if (origW != null && prevW != null && engine.wallLengthMeters(prevW) >= 0.25f && prevW != origW) {
+                                            onCommitWallEdit(origW, prevW)
+                                        }
+                                    }
+                                    "DRAW_WALL" -> {
+                                        val s = draftStartWorld
+                                        val e = draftEndWorld
+                                        if (s != null && e != null && s.distance2D(e) >= 0.25f) {
                                             onDrawWallComplete(s, e)
-                                        } else if (activeTool == FloorPlanTool.ADD_ROOM) {
+                                        }
+                                    }
+                                    "ADD_ROOM" -> {
+                                        val s = draftStartWorld
+                                        val e = draftEndWorld
+                                        if (s != null && e != null && s.distance2D(e) >= 0.5f) {
                                             onAddRoomRect(s, e)
                                         }
                                     }
                                 }
-                                draftStartWorld = null
-                                draftEndWorld = null
-                                draftSnappedVertex = null
-                                draggingCandidateId = null
-                                editingOriginalWall = null
-                                editingEndpoint = null
-                                editingPreviewWall = null
-                            },
-                            onDragCancel = {
-                                draftStartWorld = null
-                                draftEndWorld = null
-                                draftSnappedVertex = null
-                                draggingCandidateId = null
-                                editingOriginalWall = null
-                                editingEndpoint = null
-                                editingPreviewWall = null
+                            } else {
+                                // Handle single Tap
+                                val world = if (viewMode == SpatialViewMode.MODE_2D) {
+                                    engine.screenToWorld(startOffset, scalePxPerMeter, panOffset)
+                                } else null
+
+                                val hitCandidate = visibleCandidates.firstOrNull { c ->
+                                    val mx = c.userConfirmedX ?: c.userAdjustedX ?: c.estimatedX
+                                    val my = c.userConfirmedY ?: c.userAdjustedY ?: c.estimatedY
+                                    val mz = c.userConfirmedZ ?: c.userAdjustedZ ?: c.estimatedZ ?: (floor?.elevationMeters ?: 0f)
+                                    if (mx != null && my != null) {
+                                        val pt = toScreen(mx, my, mz)
+                                        hypot(pt.x - startOffset.x, pt.y - startOffset.y) <= 28f
+                                    } else false
+                                }
+
+                                if (activeTool == FloorPlanTool.EDIT_ROOM && world != null) {
+                                    val hitRoom = engine.findContainingRoom(world, rooms)
+                                    onSelectRoom(hitRoom?.id)
+                                } else if (activeTool == FloorPlanTool.EDIT_WALL && world != null) {
+                                    val hitWall = engine.nearestWallHit(world, walls, maxDistanceMeters = 0.65f)
+                                    onSelectWall(hitWall?.id)
+                                } else if (hitCandidate != null && (activeTool == FloorPlanTool.SELECT || activeTool == FloorPlanTool.DRAG_MARKER)) {
+                                    onSelectCandidate(hitCandidate.id)
+                                } else if (world != null) {
+                                    onTapWorld(world)
+                                }
                             }
-                        )
+                        }
+
+                        // Clear temporary drag overlays
+                        draftStartWorld = null
+                        draftEndWorld = null
+                        draftSnappedVertex = null
+                        draggingCandidateId = null
+                        editingOriginalWall = null
+                        editingEndpoint = null
+                        editingPreviewWall = null
+                        editingOriginalRoom = null
+                        editingPreviewRoom = null
+                        roomSnapGuideX = null
+                        roomSnapGuideY = null
                     }
                 }
         ) {
@@ -366,22 +642,67 @@ fun FloorPlanCanvas(
 
             // 3. Structural geometry (Rooms, Walls, Doors, Windows)
             if (layers.structuralGeometry) {
-                rooms.forEach { room ->
-                    drawRoom(room, floorElev, roomFill, wallColor.copy(alpha = 0.35f), labelColor, textMeasurer, ::toScreen)
+                rooms.forEach { rawRoom ->
+                    val room = if (editingPreviewRoom?.id == rawRoom.id) editingPreviewRoom!! else rawRoom
+                    val isSelectedRoom = room.id == selectedRoomId && (activeTool == FloorPlanTool.EDIT_ROOM || activeTool == FloorPlanTool.SELECT)
+                    drawRoom(
+                        room = room,
+                        floorElev = floorElev,
+                        isSelected = isSelectedRoom,
+                        fill = if (isSelectedRoom) CyanPrimary.copy(alpha = 0.16f) else roomFill,
+                        stroke = if (isSelectedRoom) CyanPrimary else wallColor.copy(alpha = 0.45f),
+                        labelColor = if (isSelectedRoom) CyanPrimary else labelColor,
+                        textMeasurer = textMeasurer,
+                        toScreen = ::toScreen
+                    )
+
+                    // Draw 4 corner resize handles on the selected room in 2D EDIT_ROOM mode
+                    if (isSelectedRoom && activeTool == FloorPlanTool.EDIT_ROOM && viewMode == SpatialViewMode.MODE_2D) {
+                        listOf(
+                            toScreen(room.minX, room.minY, floorElev),
+                            toScreen(room.maxX, room.minY, floorElev),
+                            toScreen(room.maxX, room.maxY, floorElev),
+                            toScreen(room.minX, room.maxY, floorElev)
+                        ).forEach { corner ->
+                            drawCircle(color = Color.White, radius = 11f, center = corner)
+                            drawCircle(color = CyanPrimary, radius = 8f, center = corner)
+                        }
+                    }
                 }
-                walls.forEach { rawWall ->
-                    val w = if (editingPreviewWall != null && editingPreviewWall?.id == rawWall.id) {
-                        editingPreviewWall!!
-                    } else rawWall
+
+                // Magnetic room-to-room alignment snap lines
+                roomSnapGuideX?.let { gx ->
+                    val top = toScreen(gx, -4f, floorElev)
+                    val bot = toScreen(gx, floorH + 4f, floorElev)
+                    drawLine(
+                        color = CyanPrimary,
+                        start = top,
+                        end = bot,
+                        strokeWidth = 2.5f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f))
+                    )
+                }
+                roomSnapGuideY?.let { gy ->
+                    val left = toScreen(-4f, gy, floorElev)
+                    val right = toScreen(floorW + 4f, gy, floorElev)
+                    drawLine(
+                        color = CyanPrimary,
+                        start = left,
+                        end = right,
+                        strokeWidth = 2.5f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f))
+                    )
+                }
+
+                renderedWalls.forEach { w ->
                     val isSelected = w.id == selectedWallId && activeTool == FloorPlanTool.EDIT_WALL
                     val drawColor = when {
-                        editingPreviewWall?.id == rawWall.id -> AmberTertiary
+                        editingPreviewWall?.id == w.id -> AmberTertiary
                         isSelected -> CyanPrimary
                         else -> wallColor
                     }
                     drawWall(w, floorElev, ceilingH, viewMode, drawColor, textMeasurer, ::toScreen)
 
-                    // Draw corner endpoint grab handles in EDIT_WALL mode
                     if (activeTool == FloorPlanTool.EDIT_WALL && viewMode == SpatialViewMode.MODE_2D) {
                         val b1 = toScreen(w.startX, w.startY, floorElev)
                         val b2 = toScreen(w.endX, w.endY, floorElev)
@@ -393,6 +714,7 @@ fun FloorPlanCanvas(
                         drawCircle(color = handleColor, radius = handleRadius, center = b2)
                     }
                 }
+
                 doors.forEach { d ->
                     val p = toScreen(d.x, d.y, floorElev)
                     drawArc(
@@ -561,7 +883,7 @@ fun FloorPlanCanvas(
             drawCircle(color = Color.White, radius = 9f, center = handsetScreen)
             drawCircle(color = CyanPrimary, radius = 5.5f, center = handsetScreen)
 
-            // 10. Draft wall / room preview + snap target indicator
+            // 10. Draft wall / room preview + snap indicator
             val ds = draftStartWorld
             val de = draftEndWorld
             if (ds != null && de != null) {
@@ -582,7 +904,7 @@ fun FloorPlanCanvas(
                     drawRect(
                         color = AmberTertiary.copy(alpha = 0.25f),
                         topLeft = Offset(left, top),
-                        size = Size(kotlin.math.abs(p2.x - p1.x), kotlin.math.abs(p2.y - p1.y))
+                        size = Size(abs(p2.x - p1.x), abs(p2.y - p1.y))
                     )
                 }
             }
@@ -593,17 +915,79 @@ fun FloorPlanCanvas(
             }
         }
 
+        // Floating Zoom / Fit / 3D Orbit HUD Pill (always accessible in 2D and 2.5D/3D)
+        Surface(
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            shape = RoundedCornerShape(12.dp),
+            tonalElevation = 4.dp,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { zoomAtCenter(1.25f) },
+                        modifier = Modifier.size(48.dp).testTag("canvas_zoom_in_button")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Zoom in")
+                    }
+                    IconButton(
+                        onClick = { zoomAtCenter(0.8f) },
+                        modifier = Modifier.size(48.dp).testTag("canvas_zoom_out_button")
+                    ) {
+                        Icon(Icons.Default.Remove, contentDescription = "Zoom out")
+                    }
+                    IconButton(
+                        onClick = {
+                            isoAzimuthDeg = 32f
+                            isoElevationTilt = 0.55f
+                            fitToFloor(canvasSize)
+                        },
+                        modifier = Modifier.size(48.dp).testTag("canvas_fit_button")
+                    ) {
+                        Icon(Icons.Default.CenterFocusStrong, contentDescription = "Fit floor to screen")
+                    }
+                }
+                if (viewMode == SpatialViewMode.MODE_2_5D) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
+                            onClick = { isoAzimuthDeg = (isoAzimuthDeg - 20f) % 360f },
+                            modifier = Modifier.size(48.dp).testTag("canvas_rotate_left_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.RotateLeft, contentDescription = "Rotate 3D left")
+                        }
+                        IconButton(
+                            onClick = { isoAzimuthDeg = (isoAzimuthDeg + 20f) % 360f },
+                            modifier = Modifier.size(48.dp).testTag("canvas_rotate_right_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate 3D right")
+                        }
+                    }
+                }
+            }
+        }
+
         // Corner coordinate HUD
         Text(
-            text = "${if (viewMode == SpatialViewMode.MODE_2_5D) "2.5D" else "2D"} | Cursor (%.1f, %.1f)m | Phone h=%.2fm | Hdg %.0f°".format(
-                handsetPosition.x, handsetPosition.y, phoneHeightMeters, handsetHeadingDeg
-            ),
+            text = if (viewMode == SpatialViewMode.MODE_2_5D) {
+                "3D (Pinch Zoom / Drag Orbit) | %.0f° | Cursor (%.1f, %.1f)m".format(
+                    isoAzimuthDeg, handsetPosition.x, handsetPosition.y
+                )
+            } else {
+                "2D | %.0f px/m | Cursor (%.1f, %.1f)m | Hdg %.0f°".format(
+                    scalePxPerMeter, handsetPosition.x, handsetPosition.y, handsetHeadingDeg
+                )
+            },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(8.dp)
-                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(6.dp))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f), RoundedCornerShape(6.dp))
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }
@@ -665,6 +1049,7 @@ private fun DrawScope.drawHeatmapLayer(
 private fun DrawScope.drawRoom(
     room: RoomEntity,
     floorElev: Float,
+    isSelected: Boolean,
     fill: Color,
     stroke: Color,
     labelColor: Color,
@@ -683,13 +1068,22 @@ private fun DrawScope.drawRoom(
         close()
     }
     drawPath(path, color = fill)
-    drawPath(path, color = stroke, style = Stroke(width = 1.5f))
-    val center = Offset((p1.x + p3.x) / 2f - 28f, (p1.y + p3.y) / 2f - 6f)
+    drawPath(path, color = stroke, style = Stroke(width = if (isSelected) 3f else 1.5f))
+    val wM = abs(room.maxX - room.minX)
+    val hM = abs(room.maxY - room.minY)
+    val cx = (p1.x + p3.x) / 2f
+    val cy = (p1.y + p3.y) / 2f
+    val label = "${room.name}\n%.1fm × %.1fm".format(wM, hM)
     drawText(
         textMeasurer = textMeasurer,
-        text = room.name,
-        topLeft = center,
-        style = TextStyle(color = labelColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        text = label,
+        topLeft = Offset(cx - 34f, cy - 12f),
+        style = TextStyle(
+            color = labelColor,
+            fontSize = 10.sp,
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+            fontFamily = JetBrainsMonoFamily
+        )
     )
 }
 

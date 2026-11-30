@@ -56,6 +56,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.domain.model.GeometryOrigin
 import com.example.ui.components.CameraMappingDialog
 import com.example.ui.components.DeviceInspectorSheet
 import com.example.ui.components.TutorialOverlayDialog
@@ -133,6 +134,7 @@ fun RfAtlasApp(viewModel: MainViewModel) {
     val layers by viewModel.layers.collectAsStateWithLifecycle()
     val selectedCandidateIds by viewModel.selectedCandidateIds.collectAsStateWithLifecycle()
     val selectedWallId by viewModel.selectedWallId.collectAsStateWithLifecycle()
+    val selectedRoomId by viewModel.selectedRoomId.collectAsStateWithLifecycle()
     val showTutorial by viewModel.showTutorial.collectAsStateWithLifecycle()
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
@@ -377,6 +379,7 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                                     phoneHeightMeters = phoneHeightMeters,
                                     selectedCandidateIds = selectedCandidateIds,
                                     selectedWallId = selectedWallId,
+                                    selectedRoomId = selectedRoomId,
                                     canUndo = canUndo,
                                     canRedo = canRedo,
                                     scanState = scanState,
@@ -389,7 +392,13 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                                     onSelectWall = viewModel::selectWall,
                                     onUpdateWall = viewModel::updateWall,
                                     onDeleteWall = viewModel::deleteWall,
-                                    onCreateQuickRoomBox = viewModel::createQuickRoomBox,
+                                    onSelectRoom = viewModel::selectRoom,
+                                    onUpdateRoomBounds = viewModel::updateRoomBounds,
+                                    onRenameRoom = viewModel::renameRoom,
+                                    onDeleteRoom = viewModel::deleteRoom,
+                                    onCreateQuickRoomBox = { name, w, l, dir ->
+                                        viewModel.createQuickRoomBox(name, w, l, attachDirection = dir)
+                                    },
                                     onAddRoom = { name, minX, minY, maxX, maxY ->
                                         viewModel.addRoom(name, minX, minY, maxX, maxY)
                                     },
@@ -629,16 +638,32 @@ fun RfAtlasApp(viewModel: MainViewModel) {
                 )
             }
 
-            // CameraX + Optional ARCore / IMU Mapping & Optical Inspection Dialog
+            // CameraX + Camera Tape Measure + Optional ARCore / IMU Mapping & Optical Inspection Dialog
             if (showCameraDialog) {
                 CameraMappingDialog(
                     arState = arMappingState,
                     opticalState = opticalState,
                     opticalAnalyzer = viewModel.opticalAnalyzer,
                     isOpticalMode = isOpticalDialogMode,
+                    nextRoomIndex = rooms.size + 1,
                     onStartAr = viewModel::startArMapping,
                     onPollAr = viewModel::pollArMapping,
                     onStopAr = viewModel::stopArMapping,
+                    onUpdateViewport = viewModel::updateCameraViewport,
+                    onSetCameraHoldHeight = viewModel::setCameraMeasureHeight,
+                    onPinMeasureA = viewModel::pinCameraMeasureA,
+                    onPinMeasureB = viewModel::pinCameraMeasureB,
+                    onCaptureFromFeet = viewModel::captureWallSpanFromFeet,
+                    onClearMeasure = viewModel::clearCameraMeasure,
+                    onCreateMeasuredRoom = { name, w, l ->
+                        viewModel.createQuickRoomBox(
+                            roomName = name,
+                            widthMeters = w,
+                            heightMeters = l,
+                            origin = GeometryOrigin.ARCORE_ASSISTED
+                        )
+                    },
+                    onBuildMeasuredWall = viewModel::buildSingleWallFromCameraMeasure,
                     onCaptureCorner = viewModel::captureArCorner,
                     onUndoCorner = viewModel::undoArCorner,
                     onClearCorners = viewModel::clearArCorners,
